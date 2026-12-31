@@ -3175,12 +3175,12 @@ final class CharacterRig {
 /// 照明の強さ(開発中は起動引数 -tkey 0.2 のように変えて比較できる)
 @MainActor
 enum Tune {
-    static let key = value("tkey", 0.22)
-    static let fill = value("tfill", 0.35)
-    static let rim = value("trim", 0.45)
-    static let env = value("tenv", 0.8)
+    static let key = value("tkey", 1)
+    static let fill = value("tfill", 1)
+    static let rim = value("trim", 1)
+    static let env = value("tenv", 1)
     static let white = value("twhite", 1.0)
-    static let exposure = value("texp", 0)
+    static let exposure = value("texp", 99)        // 99 = 会場ごとの設定
 
     private static func value(_ k: String, _ d: CGFloat) -> CGFloat {
         #if DEBUG
@@ -3195,6 +3195,8 @@ nonisolated enum Venue: Int, Codable, CaseIterable, Sendable, Identifiable {
     var id: Int { rawValue }
     var title: String { ["古びたバー", "カジノVIPルーム", "リゾート地の海辺"][rawValue] }
     var subtitle: String { ["煙と琥珀色の灯り、雨の夜", "摩天楼を見下ろす特別室", "夕陽が沈む、波打ち際の卓"][rawValue] }
+    /// 自動露出は画面の平均を明るめに揃えるため、夜の会場ほど下げて雰囲気を保つ
+    var exposure: CGFloat { [-2.2, -2.0, -0.6][rawValue] }
     var icon: String { ["wineglass", "crown", "beach.umbrella"][rawValue] }
 }
 
@@ -3291,11 +3293,15 @@ nonisolated struct VenuePixels: Sendable {
                 VenuePixels.sunset(Float(x) / 1024, 1 - Float(y) / 512 * 2, detail: true)
             }
             m["env"] = sky { u, h in
-                VenuePixels.sunset(u, h, detail: false) + Zoo.rgb(0xFFC070) * blob(u, h, 0.5, 0.10, 0.22)
+                let w = u - VenuePixels.sunTurn / (2 * .pi)
+                return VenuePixels.sunset(w, h, detail: false) + Zoo.rgb(0xFFC070) * blob(w, h, 0.5, 0.06, 0.20)
             }
         }
         return VenuePixels(maps: m)
     }
+
+    /// 太陽は真正面の席に重ならないよう、右へ少しずらす(ラジアン)
+    static let sunTurn: Float = 0.215
 
     /// 夕焼け空。u=0.5 が太陽の方向、h は -1(真下)〜1(真上)
     static func sunset(_ u: Float, _ h: Float, detail: Bool) -> V3 {
@@ -3306,7 +3312,7 @@ nonisolated struct VenuePixels: Sendable {
         c = mixv(c, Zoo.rgb(0x141A40), smooth(0.6, 1, k))
         let du = min(abs(u - 0.5), 1 - abs(u - 0.5)) * 2
         c = mixv(c, mixv(Zoo.rgb(0x5A4A7E), Zoo.rgb(0x1D2350), smooth(0, 0.6, k)), smooth(0.25, 1.0, du) * 0.75)
-        let sun = (du * 3.14 * du * 3.14 + (h - 0.07) * (h - 0.07) * 2.4).squareRoot()
+        let sun = (du * 3.14 * du * 3.14 + (h - 0.04) * (h - 0.04) * 2.4).squareRoot()
         c += Zoo.rgb(0xFFB060) * (0.55 * smooth(0.55, 0, sun))
         if detail {
             // 雲
@@ -3365,12 +3371,16 @@ final class VenueSet {
         SCNBox(width: w, height: h, length: d, chamferRadius: c)
     }
 
+    /// SceneKit の点光源は距離の2乗で弱まり、1000 でも 1m 先はかなり明るい。
+    /// そこで「1m 先での明るさ」(白い面がちょうど白く見える = 1)で指定できるようにする。
+    static let lumens: CGFloat = 12.6
+
     @discardableResult
-    private func omni(_ hex: Int, _ intensity: CGFloat, _ x: Float, _ y: Float, _ z: Float, reach: CGFloat) -> SCNNode {
+    private func omni(_ hex: Int, _ power: CGFloat, _ x: Float, _ y: Float, _ z: Float, reach: CGFloat) -> SCNNode {
         let l = SCNLight()
         l.type = .omni
         l.color = UIColor(hex: hex)
-        l.intensity = intensity * (z > 1 ? Tune.fill : Tune.rim)
+        l.intensity = power * VenueSet.lumens * (z > 1 ? Tune.fill : Tune.rim)
         l.attenuationStartDistance = 0
         l.attenuationEndDistance = reach
         l.attenuationFalloffExponent = 2
@@ -3382,11 +3392,11 @@ final class VenueSet {
     }
 
     /// 卓を照らす主照明
-    private func keyLight(_ hex: Int, _ intensity: CGFloat, _ x: Float, _ y: Float, _ z: Float, inner: CGFloat, outer: CGFloat) {
+    private func keyLight(_ hex: Int, _ power: CGFloat, _ x: Float, _ y: Float, _ z: Float, inner: CGFloat, outer: CGFloat) {
         let l = SCNLight()
         l.type = .spot
         l.color = UIColor(hex: hex)
-        l.intensity = intensity * Tune.key
+        l.intensity = power * VenueSet.lumens * Tune.key
         l.spotInnerAngle = inner
         l.spotOuterAngle = outer
         l.attenuationStartDistance = 0
@@ -3416,15 +3426,15 @@ final class VenueSet {
     static func softDot() -> UIImage {
         Look.image("dot") {
             Canvas.image(64, 64, opaque: false) { g in
-                g.glow(32, 32, 32, [(0, UIColor(white: 1, alpha: 1)), (0.35, UIColor(white: 1, alpha: 0.45)), (1, UIColor(white: 1, alpha: 0))])
+                g.glow(32, 32, 32, [(0, 1), (0.12, 0.80), (0.25, 0.50), (0.4, 0.25), (0.55, 0.11), (0.72, 0.035), (0.88, 0.006), (1, 0)].map { ($0.0, UIColor(white: 1, alpha: $0.1)) })
             }
         }
     }
 
-    private func halo(_ hex: Int, _ size: CGFloat, _ alpha: CGFloat, _ x: Float, _ y: Float, _ z: Float) {
+    private func halo(_ hex: Int, _ size: CGFloat, _ alpha: CGFloat, _ x: Float, _ y: Float, _ z: Float, to parent: SCNNode? = nil) {
         let m = Look.glow(VenueSet.softDot(), 1, add: true)
         m.multiply.contents = UIColor(hex: hex)
-        let n = add(SCNPlane(width: size, height: size), m, x, y, z)
+        let n = add(SCNPlane(width: size, height: size), m, x, y, z, to: parent)
         n.opacity = alpha
         n.constraints = [SCNBillboardConstraint()]
     }
@@ -3474,10 +3484,12 @@ final class VenueSet {
     }
 
     /// 布のドレープ
-    private func drape(_ w: Float, _ h: Float, folds: Float, depth: Float, _ m: SCNMaterial) -> SCNNode {
-        let mesh = Shape.sheet(nx: Int(folds * 10), nz: 6) { u, v in
+    /// tie を渡すと、房掛けの高さで外側(±1)へ絞った形になる
+    private func drape(_ w: Float, _ h: Float, folds: Float, depth: Float, _ m: SCNMaterial, tie: Float = 0) -> SCNNode {
+        let mesh = Shape.sheet(nx: Int(folds * 10), nz: tie == 0 ? 6 : 28) { u, v in
             let a = u * folds * 2 * .pi
-            return V3((u - 0.5) * w, (0.5 - v) * h, (sin(a) + 0.3 * sin(a * 2.3 + 1)) * depth * (0.7 + 0.3 * v))
+            let d = (v - 0.60) / (v < 0.60 ? 0.30 : 0.17), pinch = tie == 0 ? 0 : 0.52 * exp(-d * d)
+            return V3((u - 0.5) * w * (1 - pinch) + tie * pinch * w * 0.40, (0.5 - v) * h, (sin(a) + 0.3 * sin(a * 2.3 + 1)) * depth * (0.7 + 0.3 * v))
         }
         m.isDoubleSided = true
         return SCNNode(geometry: Look.geometry(mesh, m))
@@ -3517,7 +3529,7 @@ final class VenueSet {
         add(box(4.6, 1.02, 0.55, 0.02), panel, 0, y0 + 0.51, -2.50)
         add(box(4.9, 0.07, 0.75, 0.03), Look.pbr(tex("panel"), 0.12, tile: (5, 1)), 0, y0 + 1.05, -2.47)
         add(SCNCylinder(radius: 0.022, height: 4.6), Look.pbr(UIColor(hex: 0xB98A3A), 0.2, metal: 1), 0, y0 + 0.22, -2.12, rot: (0, 0, .pi / 2))
-        add(box(4.3, 2.2, 0.06), Look.pbr(UIColor(hex: 0x3A2A1C), 0.10, metal: 0.8), 0, y0 + 1.95, -3.50)
+        add(box(4.3, 2.2, 0.06), Look.pbr(UIColor(hex: 0x3A2A1C), 0.42, metal: 0.7), 0, y0 + 1.95, -3.50)
         var d = Dice(5)
         for s in 0..<3 {
             let y = y0 + 1.22 + Float(s) * 0.44
@@ -3559,10 +3571,10 @@ final class VenueSet {
                 g.text("BAR", 256, 128, f, UIColor(hex: 0xC8F2FF))
             }
         }
-        let sign = add(SCNPlane(width: 1.15, height: 0.575), Look.glow(neon, 1.7, add: true), -3.18, y0 + 1.95, -1.7, rot: (0, .pi / 2 - 0.25, 0))
+        let sign = add(SCNPlane(width: 1.15, height: 0.575), Look.glow(neon, 1.5, add: true), -2.99, y0 + 1.66, -2.62, rot: (0, .pi / 2 - 0.45, 0))
         flicker(sign, 0.75)
-        halo(0xFF3A6A, 2.4, 0.28, -3.1, y0 + 1.95, -1.7)
-        for (i, z) in [Float(-2.7), -0.6].enumerated() {
+        halo(0xFF3A6A, 2.8, 0.34, -2.95, y0 + 1.66, -2.62)
+        for (i, z) in [Float(-1.35), 0.2].enumerated() {
             let p = picture(i, 0.62, 0.5)
             p.position = SCNVector3(-3.24, y0 + 1.75, z)
             p.eulerAngles = SCNVector3(0, Float.pi / 2, 0)
@@ -3592,39 +3604,26 @@ final class VenueSet {
         // 天井の梁と電球
         add(SCNPlane(width: 12, height: 10), Look.pbr(tex("panel"), 0.9, tile: (6, 3)), 0, y0 + 3.3, 0, rot: (.pi / 2, 0, 0))
         for z in [Float(-2.6), -1.3, 0.2] { add(box(7, 0.20, 0.16, 0.01), dark, 0, y0 + 3.1, z) }
-        for (x, y, z) in [(-1.7, 1.42, -2.0), (-0.6, 1.55, -2.3), (0.7, 1.50, -2.3), (1.8, 1.38, -2.0), (-2.5, 1.35, -0.9), (2.5, 1.4, -0.9)] as [(Float, Float, Float)] {
-            add(SCNCylinder(radius: 0.004, height: CGFloat(2.5 - y)), Look.pbr(UIColor(hex: 0x0A0908), 0.8), x, y + (2.5 - y) / 2 + 0.05, z)
+        for (x, y, z) in [(-1.95, 1.00, -2.1), (-0.72, 1.13, -2.3), (0.62, 1.08, -2.3), (1.80, 0.98, -2.1), (-2.5, 1.35, -0.9), (2.5, 1.4, -0.9)] as [(Float, Float, Float)] {
+            add(SCNCylinder(radius: 0.004, height: CGFloat(2.4 - y)), Look.pbr(UIColor(hex: 0x0A0908), 0.8), x, y + (2.4 - y) / 2 + 0.05, z)
             add(SCNCylinder(radius: 0.017, height: 0.05), Look.pbr(UIColor(hex: 0x9A7432), 0.3, metal: 1), x, y + 0.055, z)
             add(SCNSphere(radius: 0.036), Look.glow(UIColor(hex: 0xFFC575), 2.2), x, y, z)
-            halo(0xFFA040, 0.55, 0.5, x, y, z)
+            halo(0xFFA040, 0.75, 0.5, x, y, z)
         }
         // 卓上のランプ
         let shade: [(r: Float, y: Float)] = [(0.30, 0), (0.29, 0.05), (0.18, 0.16), (0.05, 0.22), (0.035, 0.30)]
         let sm = Look.pbr(UIColor(hex: 0x12382A), 0.25)
         sm.isDoubleSided = true
         add(Look.geometry(Shape.lathe(shade, sides: 32), sm), sm, 0, 1.42, 0)
-        lightCone(0xFFC98A, top: 0.24, bottom: 1.05, height: 1.45, y: 0.72, alpha: 0.10)
 
-        keyLight(0xFFD09A, 1750, 0, 1.85, 0.12, inner: 45, outer: 105)
-        omni(0xFFC48A, 520, 0, 0.95, 1.35, reach: 4)
-        omni(0xFF8A3A, 900, 0, 1.0, -2.6, reach: 4.2)
-        omni(0xFF3A6A, 900, -2.6, 1.1, -1.5, reach: 4.0)
-        omni(0x5AA8FF, 900, 2.7, 1.1, -1.5, reach: 4.0)
+        keyLight(0xFFD6A6, 3.1, 0, 1.85, 0.12, inner: 45, outer: 105)
+        omni(0xFFCB98, 1.9, 0, 1.0, 1.35, reach: 6)
+        omni(0xFFA050, 1.7, -0.9, 1.15, -1.85, reach: 6)
+        omni(0xFFA050, 1.7, 0.9, 1.15, -1.85, reach: 6)
+        omni(0xFF3A6A, 2.0, -2.35, 0.9, -1.9, reach: 6)
+        omni(0x5AA8FF, 1.8, 2.3, 1.1, -1.4, reach: 6)
         dust(0xBFA58A, rate: 5, size: 0.55, life: 12, box: (4.5, 1.2, 3), at: SCNVector3(0, 0.7, -1.4), alpha: 0.045, rise: 0.003, add: false)
         dust(0xFFDCA8, rate: 16, size: 0.006, life: 9, box: (2.2, 1.3, 2), at: SCNVector3(0, 0.7, 0), alpha: 0.6, rise: 0.001, add: true)
-    }
-
-    private func lightCone(_ hex: Int, top: Float, bottom: Float, height: Float, y: Float, alpha: CGFloat) {
-        let img = Look.image("cone") {
-            Canvas.image(16, 128, opaque: false) { g in
-                g.vertical(0, 0, 16, 128, [(0, UIColor(white: 1, alpha: 0)), (1, UIColor(white: 1, alpha: 1))])
-            }
-        }
-        let m = Look.glow(img, 1, add: true, twoSided: true)
-        m.multiply.contents = UIColor(hex: hex)
-        let n = add(Look.geometry(Shape.lathe([(bottom, 0), (top, height)], sides: 40), m), m, 0, y - height / 2, 0)
-        n.opacity = alpha
-        n.renderingOrder = 400
     }
 
     // MARK: カジノVIPルーム
@@ -3632,48 +3631,63 @@ final class VenueSet {
     private func buildCasino() {
         let y0 = VenueSet.floorY
         let gold = Look.pbr(UIColor(hex: 0xD9A84A), 0.22, metal: 1)
+        let frameGold = Look.pbr(UIColor(hex: 0x8A6428), 0.45, metal: 0.8)
         let velvet = { Look.pbr(UIColor(hex: 0x6A0A18), 0.78) }
         let panel = Look.pbr(tex("panel"), 0.22, tile: (4, 1))
-        let marble = Look.pbr(tex("marble"), 0.10, tile: (1, 2))
+        let marble = Look.pbr(tex("marble"), 0.24, tile: (1, 2))
         add(SCNPlane(width: 12, height: 10), Look.pbr(tex("floor"), 0.92, tile: (9, 7.5)), 0, y0, 0, rot: (-.pi / 2, 0, 0))
         // 正面: 夜景の大窓
         let city = Look.image("city") {
-            Canvas.image(1024, 512) { g in
-                g.vertical(0, 0, 1024, 512, [(0, UIColor(hex: 0x050817)), (0.55, UIColor(hex: 0x1A1F45)), (0.8, UIColor(hex: 0x5A3550)), (1, UIColor(hex: 0x2A1A2C))])
+            Canvas.image(2048, 1024) { g in
+                g.vertical(0, 0, 2048, 1024, [(0, UIColor(hex: 0x04060F)), (0.45, UIColor(hex: 0x101632)), (0.72, UIColor(hex: 0x3B2A4C)), (0.9, UIColor(hex: 0x7A4A4E)), (1, UIColor(hex: 0x4A2E3A))])
                 var q = Dice(21)
-                for layer in 0..<3 {
-                    let tone = [0x1C2142, 0x121530, 0x0A0C1C][layer]
-                    var x: CGFloat = -20
-                    while x < 1040 {
-                        let w = CGFloat(q.range(34, 92)), h = CGFloat(q.range(90, 330)) * (layer == 2 ? 0.72 : 1)
-                        g.rect(x, 512 - h, w, h, UIColor(hex: tone))
-                        if q.next() > 0.7 { g.rect(x + w / 2 - 1.5, 512 - h - 34, 3, 34, UIColor(hex: tone)); g.disc(x + w / 2, 512 - h - 34, 3, UIColor(hex: 0xFF4A4A)) }
-                        var wy = 512 - h + 8
-                        while wy < 506 {
-                            var wx = x + 5
-                            while wx < x + w - 7 {
-                                if q.next() > 0.52 {
-                                    let c = [0xFFD890, 0xFFC060, 0xE8F0FF, 0xFFE9C0, 0x8FC8FF][Int(q.next() * 5)]
-                                    g.rect(wx, wy, 5, 6, UIColor(hex: c, alpha: CGFloat(q.range(0.35, 1)) * (0.5 + 0.25 * CGFloat(layer))))
+                // 奥ほど小さく、もやに溶ける4層のビル群
+                for layer in 0..<4 {
+                    let near = CGFloat(layer) / 3
+                    let tone = [0x33294A, 0x201F3C, 0x12142A, 0x080A17][layer]
+                    let ww = 3 + 3.5 * near, wh = 3.5 + 4.5 * near, gx = ww * 1.9, gy = wh * 2.0
+                    var x: CGFloat = -30
+                    while x < 2070 {
+                        let w = CGFloat(q.range(46, 96)) * (1 + near * 0.9), h = CGFloat(q.range(210, 620)) * (1 - near * 0.22), top = 1024 - h
+                        g.vertical(x, top, w, h, [(0, UIColor(hex: tone)), (1, UIColor(hex: [0x6A4452, 0x40304A, 0x1E1C34, 0x0C0E1C][layer]))])
+                        let crown = q.next()
+                        if crown > 0.80 { g.rect(x + w * 0.22, top - 26, w * 0.56, 26, UIColor(hex: tone)); g.rect(x + w / 2 - 1.5, top - 74, 3, 50, UIColor(hex: tone)); g.glow(x + w / 2, top - 74, 9, [(0, UIColor(hex: 0xFF5A4A)), (1, UIColor(hex: 0xFF3A2A, alpha: 0))]) }
+                        else if crown > 0.62 { g.rect(x, top, w, 3, UIColor(hex: [0x6FD0FF, 0xFFC86A, 0xFF7AB0][Int(crown * 100) % 3], alpha: 0.9)) }
+                        let warm = q.next() > 0.35, busy = q.range(0.25, 0.68)
+                        var wy = top + 10
+                        while wy < 1018 {
+                            var wx = x + 6
+                            let floorOn = q.next() < 0.12     // 階ごと灯っているフロア
+                            while wx < x + w - ww - 4 {
+                                if floorOn || q.next() < busy {
+                                    let c = warm ? [0xFFD08A, 0xFFBE6A, 0xFFE6BC][Int(q.next() * 3)] : [0xDCE8FF, 0xB8D4FF, 0xFFF0D8][Int(q.next() * 3)]
+                                    g.rect(wx, wy, ww, wh, UIColor(hex: c, alpha: CGFloat(q.next() * q.next()) * 0.85 + 0.08))
                                 }
-                                wx += 10
+                                wx += gx
                             }
-                            wy += 13
+                            wy += gy
                         }
-                        x += w + CGFloat(q.range(-6, 16))
+                        x += w + CGFloat(q.range(-14, 26)) * (1 + near)
                     }
+                    if layer < 3 { g.vertical(0, 620, 2048, 404, [(0, UIColor(hex: 0x8A5560, alpha: 0)), (1, UIColor(hex: 0x9A6260, alpha: 0.30))]) }
+                }
+                // 街路の光だまり
+                for _ in 0..<34 {
+                    let c = [0xFFB45A, 0xFFD89A, 0xFF7A5A, 0x9AC8FF][Int(q.next() * 4)]
+                    g.glow(CGFloat(q.range(0, 2048)), CGFloat(q.range(940, 1020)), CGFloat(q.range(14, 46)), [(0, UIColor(hex: c, alpha: 0.6)), (1, UIColor(hex: c, alpha: 0))])
                 }
             }
         }
-        add(SCNPlane(width: 5.0, height: 2.5), Look.glow(city, 1.25), 0, y0 + 1.80, -3.9)
-        for k in 0..<5 { add(box(0.05, 2.7, 0.06), gold, -2.1 + Float(k) * 1.05, y0 + 1.75, -3.55) }
-        add(box(5.4, 0.06, 0.08), gold, 0, y0 + 0.62, -3.55)
+        add(SCNPlane(width: 5.0, height: 2.5), Look.glow(city, 1.1), 0, y0 + 1.80, -3.9)
+        for k in 0..<4 { add(box(0.045, 2.7, 0.06), frameGold, -2.1 + Float(k) * 1.4, y0 + 1.75, -3.55) }
+        add(box(5.4, 0.06, 0.08), frameGold, 0, y0 + 0.62, -3.55)
         add(box(5.4, 0.62, 0.20, 0.01), panel, 0, y0 + 0.31, -3.55)
         for s in [Float(-1), 1] {
-            let c = drape(1.15, 3.1, folds: 7, depth: 0.075, velvet())
-            c.position = SCNVector3(s * 2.15, y0 + 1.6, -3.32)
+            let c = drape(1.30, 3.1, folds: 9, depth: 0.075, velvet(), tie: s)
+            c.position = SCNVector3(s * 2.05, y0 + 1.6, -3.32)
             root.addChildNode(c)
-            add(SCNTorus(ringRadius: 0.30, pipeRadius: 0.022), gold, s * 2.25, y0 + 1.15, -3.28, rot: (0.2, 0, s * 0.35))
+            let tie = add(SCNTorus(ringRadius: 0.30, pipeRadius: 0.03), gold, s * 2.32, y0 + 1.29, -3.30, rot: (0.12, 0, s * 0.22))
+            tie.scale = SCNVector3(0.92, 1.3, 0.42)
             // 大理石の柱
             for z in [Float(-3.05), -0.9] {
                 add(SCNCylinder(radius: 0.19, height: 3.2), marble, s * 3.0, y0 + 1.6, z)
@@ -3704,7 +3718,7 @@ final class VenueSet {
         // シャンデリア
         for (cx, cz, sc) in [(-1.35, -2.4, 0.8), (1.35, -2.4, 0.8), (0, 0.05, 1.15)] as [(Float, Float, Float)] {
             let ch = SCNNode()
-            ch.position = SCNVector3(cx, sc > 1 ? 1.62 : 1.36, cz)
+            ch.position = SCNVector3(cx, sc > 1 ? 1.62 : 1.00, cz)
             ch.scale = SCNVector3(sc, sc, sc)
             root.addChildNode(ch)
             let crystal = Look.pbr(UIColor(hex: 0xFFF4DC), 0.04, metal: 0.2, emission: UIColor(hex: 0xFFD79A), emit: 0.9)
@@ -3717,19 +3731,19 @@ final class VenueSet {
                     if k % 2 == 0 { add(SCNCapsule(capRadius: 0.011, height: 0.06), Look.glow(UIColor(hex: 0xFFE2AE), 2.4), cos(a) * r, y + 0.045, sin(a) * r, to: ch) }
                 }
             }
-            add(SCNCylinder(radius: 0.012, height: 1.1), gold, 0, 0.65, 0, to: ch)
-            halo(0xFFC878, 1.5 * CGFloat(sc), 0.45, cx, sc > 1 ? 1.7 : 1.42, cz)
+            add(SCNCylinder(radius: 0.012, height: 1.6), gold, 0, 0.90, 0, to: ch)
+            halo(0xFFC878, 1.9 * CGFloat(sc), 0.42, cx, sc > 1 ? 1.7 : 1.08, cz)
         }
         // 奥のルーレット卓
         add(SCNCylinder(radius: 0.42, height: 0.10), panel, -1.55, 0.02, -2.75)
         add(SCNCylinder(radius: 0.34, height: 0.03), gold, -1.55, 0.09, -2.75)
         add(SCNCylinder(radius: 0.16, height: 0.80), panel, -1.55, -0.40, -2.75)
 
-        keyLight(0xFFE2B8, 1700, 0, 1.95, 0.15, inner: 50, outer: 110)
-        omni(0xFFDDB4, 560, 0, 1.0, 1.35, reach: 4)
-        omni(0xFFB050, 850, -2.4, 1.2, -1.9, reach: 4)
-        omni(0xFFB050, 850, 2.4, 1.2, -1.9, reach: 4)
-        omni(0x7A86FF, 700, 0, 1.3, -3.0, reach: 4)
+        keyLight(0xFFE8CA, 2.7, 0, 1.95, 0.15, inner: 50, outer: 110)
+        omni(0xFFE2C0, 2.0, 0, 1.05, 1.35, reach: 6)
+        omni(0xFFB45C, 2.2, -1.9, 1.25, -1.8, reach: 6)
+        omni(0xFFB45C, 2.2, 1.9, 1.25, -1.8, reach: 6)
+        omni(0x8A94FF, 0.9, 0, 1.5, -2.2, reach: 6)
         dust(0xFFE2B0, rate: 9, size: 0.005, life: 9, box: (2.4, 1.3, 2), at: SCNVector3(0, 0.8, 0), alpha: 0.5, rise: 0.001, add: true)
     }
 
@@ -3786,7 +3800,11 @@ final class VenueSet {
 
     private func buildBeach() {
         let y0 = VenueSet.floorY
-        // 空のドーム(太陽は正面 -z)
+        // 夕日のある側(空・太陽・照り返し)をまとめて回す
+        let west = SCNNode()
+        west.eulerAngles = SCNVector3(0, -VenuePixels.sunTurn, 0)
+        root.addChildNode(west)
+        // 空のドーム(太陽は west の -z)
         let dome = Shape.sheet(nx: 48, nz: 24) { u, v in
             let a = (u - 0.5) * 2 * Float.pi, e = (0.5 - v) * Float.pi * 0.998
             return V3(sin(a) * cos(e), sin(e), -cos(a) * cos(e)) * 60
@@ -3795,12 +3813,12 @@ final class VenueSet {
         for i in 0..<sky.count { sky.uv[i * 2 + 1] = 0.5 - 0.5 * sky.pos[i * 3 + 1] / 60 }
         let sm = Look.glow(tex("sky"), 1, twoSided: true)
         sm.writesToDepthBuffer = false
-        let sn = add(Look.geometry(sky, sm), sm, 0, 0, 0)
+        let sn = add(Look.geometry(sky, sm), sm, 0, 0, 0, to: west)
         sn.renderingOrder = -100
         // 太陽
-        let sun = Look.glow(UIColor(hex: 0xFFF0C0), 2.0)
-        add(SCNPlane(width: 4.6, height: 4.6), sun, 0, 3.4, -57).geometry.map { ($0 as? SCNPlane)?.cornerRadius = 2.3 }
-        halo(0xFFB860, 34, 0.75, 0, 3.4, -56)
+        let sun = Look.glow(UIColor(hex: 0xFFE2A0), 1.5)
+        add(SCNPlane(width: 5.0, height: 5.0), sun, 0, 1.75, -57, to: west).geometry.map { ($0 as? SCNPlane)?.cornerRadius = 2.5 }
+        halo(0xFFA850, 26, 0.42, 0, 1.9, -56, to: west)
         // 島影
         for (x, w, h) in [(-22, 15, 2.6), (-31, 12, 3.6), (27, 18, 2.2)] as [(Float, Float, Float)] {
             let m = Shape.sheet(nx: 24, nz: 1) { u, v in
@@ -3827,7 +3845,7 @@ final class VenueSet {
                 }
             }
         }
-        let gn = add(SCNPlane(width: 11, height: 50), Look.glow(glint, 1.2, add: true), 0, y0 - 0.05, -29.5, rot: (-.pi / 2, 0, 0))
+        let gn = add(SCNPlane(width: 11, height: 50), Look.glow(glint, 0.85, add: true), 0, y0 - 0.05, -29.5, to: west, rot: (-.pi / 2, 0, 0))
         gn.runAction(.repeatForever(.sequence([.fadeOpacity(to: 0.72, duration: 1.4), .fadeOpacity(to: 1, duration: 1.7)])))
         // 砂浜(手前へゆるく上る)
         let sand = Shape.sheet(nx: 40, nz: 28, uvScale: 1) { u, v in
@@ -3864,10 +3882,17 @@ final class VenueSet {
         // 円形デッキ
         add(SCNCylinder(radius: 2.05, height: 0.10), Look.pbr(tex("deck"), 0.7, tile: (3, 3)), 0, y0 - 0.02, 0.1)
         // ヤシの木
-        palm(-3.0, -2.5, 3.3, lean: 0.8, seed: 3)
-        palm(-4.4, -3.4, 4.2, lean: 1.2, seed: 8)
-        palm(3.4, -2.8, 3.6, lean: -0.8, seed: 5)
-        palm(5.2, -4.0, 4.4, lean: 0.7, seed: 12)
+        palm(-3.7, -2.3, 2.75, lean: 0.7, seed: 3)
+        palm(4.1, -2.7, 2.85, lean: -0.7, seed: 5)
+        palm(5.6, -4.0, 3.2, lean: 0.5, seed: 12)
+        // 左奥の岬
+        for (x, z, w, h) in [(-9.6, -11.0, 4.6, 0.55), (-12.5, -12.5, 5.0, 0.8)] as [(Float, Float, Float, Float)] {
+            let spit = add(SCNSphere(radius: 1), Look.pbr(tex("sand"), 0.95, tile: (6, 3)), x, y0 - 0.08, z)
+            spit.scale = SCNVector3(w, h, 1.7)
+        }
+        palm(-8.2, -11.0, 3.3, lean: 0.9, seed: 8)
+        palm(-9.6, -11.4, 3.9, lean: -0.5, seed: 21)
+        palm(-11.0, -11.2, 3.2, lean: -1.0, seed: 34)
         // 支柱とストリングライト
         let post = Look.pbr(UIColor(hex: 0x4A3322), 0.85)
         let posts = [V3(-2.1, 1.28, -1.55), V3(2.1, 1.28, -1.55), V3(2.3, 1.34, 1.5), V3(-2.3, 1.34, 1.5)]
@@ -3905,16 +3930,16 @@ final class VenueSet {
         let l = SCNLight()
         l.type = .directional
         l.color = UIColor(hex: 0xFF9A52)
-        l.intensity = 1500 * Tune.rim
+        l.intensity = 1.6 * VenueSet.lumens * Tune.rim
         let ln = SCNNode()
         ln.light = l
         ln.position = SCNVector3(0, 1.5, -10)
         ln.look(at: SCNVector3(0, 0.1, 0))
-        root.addChildNode(ln)
-        keyLight(0xFFD8A8, 1250, 0.3, 1.95, 0.7, inner: 55, outer: 120)
-        omni(0xFFD9B8, 560, 0, 0.95, 1.5, reach: 4.5)
-        omni(0xFF8A3A, 600, -1.75, 0.75, -2.2, reach: 3)
-        omni(0xFF8A3A, 600, 1.75, 0.75, -2.2, reach: 3)
+        west.addChildNode(ln)
+        keyLight(0xFFE0B8, 3.3, 0.3, 1.95, 0.7, inner: 55, outer: 120)
+        omni(0xFFDDC0, 1.5, 0, 1.0, 1.5, reach: 6)
+        omni(0xFF8A3A, 0.6, -1.75, 0.85, -2.1, reach: 5)
+        omni(0xFF8A3A, 0.6, 1.75, 0.85, -2.1, reach: 5)
         dust(0xFFD9A0, rate: 6, size: 0.006, life: 9, box: (4, 1.2, 3), at: SCNVector3(0, 0.5, -0.8), alpha: 0.6, rise: 0.002, add: true)
     }
 }
@@ -5111,6 +5136,7 @@ final class CardNode {
     func set(_ c: Card) {
         let m = Look.pbr(Look.face(c), 0.42)
         m.diffuse.mipFilter = .linear
+        m.diffuse.intensity = 0.78      // 真下の照明で白飛びさせない
         front.materials = [m]
     }
 
@@ -5173,7 +5199,7 @@ final class Stage: ObservableObject {
     static let baseFov: CGFloat = 50
 
     var quality: Quality = .high { didSet { applyQuality() } }
-    var brightness: Float = 0 { didSet { camera.exposureOffset = CGFloat(brightness) + Tune.exposure } }
+    var brightness: Float = 0 { didSet { applyExposure() } }
 
     init() {
         view.scene = scene
@@ -5190,7 +5216,7 @@ final class Stage: ObservableObject {
         camera.zFar = 140
         camera.wantsHDR = true
         camera.wantsExposureAdaptation = false
-        camera.exposureOffset = Tune.exposure
+        applyExposure()
         camera.whitePoint = Tune.white
         camera.bloomIntensity = 0.45
         camera.bloomThreshold = 0.95
@@ -5223,6 +5249,11 @@ final class Stage: ObservableObject {
         scene.rootNode.addChildNode(props)
         applyQuality()
         trackTags()
+    }
+
+    private func applyExposure() {
+        let base = Tune.exposure < 90 ? Tune.exposure : (wantedVenue ?? .bar).exposure
+        camera.exposureOffset = base + CGFloat(brightness)
     }
 
     private func applyQuality() {
@@ -5262,6 +5293,7 @@ final class Stage: ObservableObject {
         guard wantedVenue == v, venueSet?.venue != v else { return }
         venueSet?.root.removeFromParentNode()
         venueSet = set
+        applyExposure()
         scene.rootNode.addChildNode(set.root)
         scene.lightingEnvironment.contents = set.tex("env")
         scene.lightingEnvironment.intensity = [0.75, 0.85, 0.95][v.rawValue] * Tune.env
@@ -5402,26 +5434,71 @@ final class Stage: ObservableObject {
 
     private func vec(_ p: V3) -> SCNVector3 { SCNVector3(p.x, p.y, p.z) }
 
+    /// 背もたれ。バーとカジノはボタン留めの革張り/ベルベット、海辺は籐編み
     private func chair() -> SCNNode {
         let n = SCNNode()
         let v = venueSet?.venue ?? .bar
+        let w: Float = 0.52, h: Float = 0.68
+        let arch: Float = [0.03, 0.12, 0.17][v.rawValue]
+        // 縁の曲線。u は左→右、上辺は中央が高い
+        func edge(_ u: Float) -> Float { h / 2 - arch * pow(abs(2 * u - 1), 2.4) }
+        let quilted = v != .beach
+        let mesh = Shape.sheet(nx: quilted ? 48 : 16, nz: quilted ? 60 : 16) { u, t in
+            let top = edge(u), y = top + (-h / 2 - top) * t
+            let puff = (1 - pow(abs(2 * u - 1), 5)) * (1 - pow(abs(2 * t - 1), 6))
+            var z = (quilted ? 0.040 : 0.012) * puff
+            if quilted {
+                let a = u * 4, b = t * 5
+                z += 0.020 * puff * (abs(sin(.pi * (a + b) / 1)) * abs(sin(.pi * (a - b) / 1))).squareRoot()
+            }
+            return V3((u - 0.5) * w, y, z)
+        }
         let pad: SCNMaterial, frame: SCNMaterial
         switch v {
-        case .bar: pad = Look.pbr(UIColor(hex: 0x4A1D14), 0.42); frame = Look.pbr(UIColor(hex: 0x2A150B), 0.35)
-        case .casino: pad = Look.pbr(UIColor(hex: 0x5E0A1A), 0.7); frame = Look.pbr(UIColor(hex: 0xD0A048), 0.25, metal: 1)
-        case .beach: pad = Look.pbr(UIColor(hex: 0xE6DCC6), 0.85); frame = Look.pbr(UIColor(hex: 0x8A6238), 0.7)
+        case .bar: pad = Look.pbr(UIColor(hex: 0x4E2015), 0.40); frame = Look.pbr(UIColor(hex: 0x2A150B), 0.30)
+        case .casino: pad = Look.pbr(UIColor(hex: 0x660C1E), 0.62); frame = Look.pbr(UIColor(hex: 0xC2933C), 0.30, metal: 1)
+        case .beach:
+            let weave = Look.image("rattan") {
+                Canvas.image(256, 256, opaque: true) { g in
+                    g.fill(UIColor(hex: 0x3A2415))
+                    for r in 0..<16 { for c in 0..<16 {
+                        let x = CGFloat(c) * 16, y = CGFloat(r) * 16, over = (r + c) % 2 == 0
+                        let box = over ? CGRect(x: x - 2, y: y + 2.5, width: 20, height: 11) : CGRect(x: x + 2.5, y: y - 2, width: 11, height: 20)
+                        g.shape(UIBezierPath(roundedRect: box, cornerRadius: 5), UIColor(hex: (r * 7 + c * 3) % 5 == 0 ? 0xA9794A : 0xBE8F5C))
+                        let hi = over ? CGRect(x: x + 1, y: y + 4.5, width: 14, height: 3) : CGRect(x: x + 4.5, y: y + 1, width: 3, height: 14)
+                        g.shape(UIBezierPath(roundedRect: hi, cornerRadius: 1.5), UIColor(hex: 0xE2BC88, alpha: 0.7))
+                    } }
+                }
+            }
+            pad = Look.pbr(weave, 0.7, tile: (2.4, 3)); frame = Look.pbr(UIColor(hex: 0x8A5C34), 0.6)
         }
-        if v != .beach, let k = Look.kit { pad.normal.contents = Look.pixels("leather") { k.leatherBump }; pad.normal.intensity = v == .bar ? 0.5 : 0.15; Look.setTile(pad.normal, (4, 4)) }
-        let back = SCNNode(geometry: SCNBox(width: 0.50, height: 0.66, length: 0.08, chamferRadius: 0.04))
-        back.geometry?.materials = [pad]
-        back.position = SCNVector3(0, -0.12, -0.33)
+        pad.isDoubleSided = true
+        if quilted, let k = Look.kit { pad.normal.contents = Look.pixels("leather") { k.leatherBump }; pad.normal.intensity = v == .bar ? 0.4 : 0.12; Look.setTile(pad.normal, (4, 5)) }
+        let back = SCNNode()
+        back.position = SCNVector3(0, -0.10, -0.345)
         back.eulerAngles = SCNVector3(-0.10, 0, 0)
-        let rim = SCNNode(geometry: SCNBox(width: 0.56, height: 0.72, length: 0.05, chamferRadius: 0.025))
-        rim.geometry?.materials = [frame]
-        rim.position = SCNVector3(0, -0.12, -0.355)
-        rim.eulerAngles = back.eulerAngles
+        back.addChildNode(SCNNode(geometry: Look.geometry(mesh, pad)))
+        // 裏板と枠
+        let rear = Shape.sheet(nx: 16, nz: 6) { u, t in
+            let top = edge(1 - u), y = top + (-h / 2 - top) * t
+            return V3((0.5 - u) * w, y, -0.014)
+        }
+        frame.isDoubleSided = true
+        back.addChildNode(SCNNode(geometry: Look.geometry(rear, frame)))
+        var line = [V3(-w / 2, -h / 2, 0)]
+        line += (0...24).map { k in let u = Float(k) / 24; return V3((u - 0.5) * w, edge(u), 0) }
+        line.append(V3(w / 2, -h / 2, 0))
+        back.addChildNode(SCNNode(geometry: Look.geometry(Shape.tube(line, radius: { _ in v == .beach ? 0.017 : 0.014 }, sides: 10), frame)))
+        if quilted {
+            var dots = MeshData()
+            for a in 1..<8 { for b in 1..<10 where (a + b) % 2 == 0 {
+                let u = Float(a) / 8, t = Float(b) / 10, top = edge(u)
+                let puff = (1 - pow(abs(2 * u - 1), 5)) * (1 - pow(abs(2 * t - 1), 6))
+                dots.append(Shape.ball(V3((u - 0.5) * w, top + (-h / 2 - top) * t, 0.040 * puff + 0.001), V3(0.0085, 0.0085, 0.005), seg: 8))
+            } }
+            back.addChildNode(SCNNode(geometry: Look.geometry(dots, v == .casino ? frame : pad)))
+        }
         n.addChildNode(back)
-        n.addChildNode(rim)
         return n
     }
 

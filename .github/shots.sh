@@ -16,16 +16,12 @@ X=""; [ "$(uname -m)" = x86_64 ] && X="-tiny"       # Intel は描画が遅い�
 await() { for _ in $(seq 1 300); do [ -e "$DATA/demo-$1" ] && return; sleep 0.5; done; echo "no $1" >> out/launch.txt; }
 run() { xcrun simctl terminate "$ID" $B >/dev/null 2>&1; rm -f "$DATA"/demo-*; echo "$(date -u +%T) $*" >> out/launch.txt; xcrun simctl launch "$ID" $B "$@" $X >> out/launch.txt 2>&1; await ready; }
 share() { wait; bash .github/share.sh progress >/dev/null 2>&1; }
-run -demo bar -auto; sleep 8; shot bar1; share; sleep 8; shot bar2
+for v in bar casino beach; do run -demo $v -auto; sleep 8; shot ${v}1; share; done
+run -demo bar -auto -texp 0; sleep 8; shot barX; share
 run; sleep 5; shot title; share
 run -demo bar -emote; await emote; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do shot emote$i; sleep 0.7; done; share
-for v in casino beach; do run -demo $v -auto; sleep 8; shot ${v}1; sleep 12; shot ${v}2; share; done
 run -demo beach -peek; sleep 10; shot peek
 run -demo casino -screen lobby; sleep 5; shot lobby; share
-if [ -z "$X" ]; then
-  run -demo bar -auto -tkey 0.12 -tfill 0.2; sleep 9; shot barB
-  run -demo bar -auto -tkey 0.35 -tfill 0.35 -twhite 2; sleep 9; shot barC
-fi
 wait
 ls ~/Library/Logs/DiagnosticReports/*Animal* 2>/dev/null | head -2 | while read f; do head -c 9000 "$f" >> out/crash.txt; done
 true
