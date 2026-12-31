@@ -1,5 +1,5 @@
 //
-//  AnimalHoldem.swift  —  アニマル・ホールデム
+//  AnimalHoldem.swift  —  ANIMAL Hold'em
 //
 //  iPhone用 テキサスホールデム(1ファイル完結 / 外部素材なし / iOS 16以上)
 //
@@ -4195,7 +4195,7 @@ final class Stage: ObservableObject {
                 g.ring(512, 512, 372, 4, gold)
                 g.ring(512, 512, 362, 1.5, gold)
                 g.line(UIBezierPath(roundedRect: CGRect(x: 322, y: 512, width: 380, height: 128), cornerRadius: 18), 2.5, UIColor(hex: 0xD6B25E, alpha: 0.35))
-                g.text("ANIMAL HOLD'EM", 512, 690, Look.serif(38, .semibold), UIColor(hex: 0xD6B25E, alpha: 0.55))
+                g.text("ANIMAL Hold'em", 512, 690, Look.serif(38, .semibold), UIColor(hex: 0xD6B25E, alpha: 0.55))
                 g.shape(UIBezierPath(ovalIn: CGRect(x: 484, y: 316, width: 56, height: 44)), UIColor(hex: 0xD6B25E, alpha: 0.35))
                 for (x, y) in [(476, 304), (500, 286), (524, 286), (548, 304)] as [(CGFloat, CGFloat)] {
                     g.shape(UIBezierPath(ovalIn: CGRect(x: x - 10, y: y - 13, width: 20, height: 26)), UIColor(hex: 0xD6B25E, alpha: 0.35))
@@ -5154,7 +5154,7 @@ struct TitleView: View {
         HStack {
             VStack(alignment: .leading, spacing: 10) {
                 Text("ANIMAL").font(Theme.serif(20, .semibold)).kerning(10).foregroundStyle(Theme.gold)
-                Text("HOLD'EM").font(Theme.serif(50, .black)).foregroundStyle(Theme.paleGold)
+                Text("Hold'em").font(Theme.serif(50, .black)).foregroundStyle(Theme.paleGold)
                     .lineLimit(1).minimumScaleFactor(0.6)
                 Text("けものたちのテキサスホールデム").font(.system(size: 13)).foregroundStyle(.white.opacity(0.75))
                     .padding(.bottom, 8)
@@ -5255,7 +5255,7 @@ struct LobbyView: View {
                         .textSelection(.enabled)
                 }
                 if let c = hub.roomCode {
-                    ShareLink(item: "アニマル・ホールデムの部屋コード: \(c)") { Image(systemName: "square.and.arrow.up") }
+                    ShareLink(item: "ANIMAL Hold'em の部屋コード: \(c)") { Image(systemName: "square.and.arrow.up") }
                         .foregroundStyle(Theme.gold).frame(width: 44, height: 44)
                 }
             } else {

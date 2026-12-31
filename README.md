@@ -1,4 +1,4 @@
-# アニマル・ホールデム
+# ANIMAL Hold'em
 
 動物たちと円卓を囲む、1人称視点の3Dテキサスホールデム(iPhone用)。
 アプリ本体は [`AnimalHoldem.swift`](AnimalHoldem.swift) の1ファイルだけです。
