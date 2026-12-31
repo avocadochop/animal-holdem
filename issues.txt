@@ -1,0 +1,2 @@
+/Users/runner/work/animal-holdem/animal-holdem/AnimalHoldem.swift:5152:19: warning: consider using asynchronous alternative function
+2026-12-31 23:16:08.656 appintentsmetadataprocessor[30214:76443] warning: Metadata extraction skipped. No AppIntents.framework dependency found.

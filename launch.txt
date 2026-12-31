@@ -1,0 +1,18 @@
+23:22:32 -demo beach -peek
+com.animalholdem.game: 36698
+23:26:54 -demo bar -peek
+com.animalholdem.game: 40726
+23:28:31 -demo casino -peek
+com.animalholdem.game: 42374
+23:29:46 -demo casino -screen lobby
+com.animalholdem.game: 43632
+23:30:59 -demo bar -emote
+com.animalholdem.game: 44947
+23:34:17 -demo beach -auto
+com.animalholdem.game: 47792
+23:35:40 -demo bar -auto
+com.animalholdem.game: 49766
+23:36:40 -demo casino -auto
+com.animalholdem.game: 51652
+23:38:38 
+com.animalholdem.game: 53376
