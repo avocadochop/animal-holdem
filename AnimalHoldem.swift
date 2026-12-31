@@ -703,6 +703,20 @@ nonisolated struct MeshData: Sendable {
     mutating func quad(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32) {
         idx.append(contentsOf: [a, b, c, a, c, d])
     }
+    /// 頂点を動かしたあとに法線を作り直す
+    mutating func smoothNormals() {
+        var sum = [V3](repeating: V3(0, 0, 0), count: count)
+        for t in stride(from: 0, to: idx.count, by: 3) {
+            let a = Int(idx[t]), b = Int(idx[t + 1]), c = Int(idx[t + 2])
+            let f = vcross(p(b) - p(a), p(c) - p(a))
+            sum[a] = sum[a] + f; sum[b] = sum[b] + f; sum[c] = sum[c] + f
+        }
+        for i in 0..<count {
+            var k = vnorm(sum[i])
+            if vdot(k, n(i)) < 0 { k = k * -1 }
+            nrm[i * 3] = k.x; nrm[i * 3 + 1] = k.y; nrm[i * 3 + 2] = k.z
+        }
+    }
     mutating func append(_ o: MeshData) {
         let base = UInt32(count)
         pos += o.pos; nrm += o.nrm; uv += o.uv; col += o.col
@@ -925,6 +939,47 @@ nonisolated enum Shape {
         return m
     }
 
+    /// 虹彩の外周(テクスチャ半径に対する割合)
+    static let irisEdge: Float = 0.64
+
+    /// 虹彩が奥まった眼球。上に `cornea` をかぶせると瞳が立体的に見える
+    static func iris(_ seg: Int = 28) -> MeshData {
+        var m = eyeball(seg)
+        let edge = irisEdge * .pi / 2
+        for i in 0..<m.count {
+            let p = m.p(i), a = acos(max(-1, min(1, p.z)))
+            if a >= edge { continue }
+            let k = sin(a) / sin(edge)
+            let z = cos(edge) + 0.26 * (1 - k * k) + 0.10 * smooth(1, 0.9, k)
+            m.pos[i * 3 + 2] = z
+            let n = vnorm(V3(p.x * 0.30, p.y * 0.30, 1))
+            m.nrm[i * 3] = n.x; m.nrm[i * 3 + 1] = n.y; m.nrm[i * 3 + 2] = n.z
+        }
+        return m
+    }
+
+    /// 透明な角膜。わずかに前へふくらむ
+    static func cornea(_ seg: Int = 24) -> MeshData {
+        var m = MeshData()
+        for j in 0...seg {
+            let a = Float(j) / Float(seg) * 1.5
+            for i in 0...(seg * 2) {
+                let b = Float(i) / Float(seg * 2) * 2 * .pi
+                let n = V3(sin(a) * cos(b), sin(a) * sin(b), cos(a))
+                m.add(n * (1.005 + 0.035 * smooth(1.1, 0.2, a)), n, 0.5, 0.5)
+            }
+        }
+        let w = UInt32(seg * 2 + 1)
+        for j in 0..<UInt32(seg) { for i in 0..<UInt32(seg * 2) { m.quad(j * w + i, (j + 1) * w + i, (j + 1) * w + i + 1, j * w + i + 1) } }
+        return m
+    }
+
+    /// まぶたの縁の濡れた肉厚
+    static func lidRim() -> MeshData {
+        let pts = (0...26).map { i -> V3 in let b = (Float(i) / 26 * 2 - 1) * 1.62; return V3(sin(b), 0.0, cos(b)) }
+        return tube(pts, radius: { 0.030 + 0.040 * sin($0 * .pi) }, sides: 8)
+    }
+
     /// 前方(+z)から見た平面投影UVを持つ球(眼球用)
     static func eyeball(_ seg: Int = 18) -> MeshData {
         var m = MeshData()
@@ -993,12 +1048,15 @@ nonisolated struct HeadDesign: Sendable {
     var blobs: [Blob] = []
     var eye = V3(0.36, 0.12, 0.80)
     var eyeR: Float = 0.15
+    static let gaze: Float = 0.45    // 瞳の外向き補正
+    static let eyeSink: Float = 0.60 // 眼球を肌へ埋める深さ(半径比)
+    var eyeCenter: V3 { let c = Clay(blobs), s = c.snap(eye); return s - c.normal(s, 0.05) * (eyeR * HeadDesign.eyeSink) }
     var eyeTurn: Float = 14          // 外向き角度
     var iris = V3(0.45, 0.25, 0.08)
     var slitPupil = false
     var pupil: Float = 0.5
     var lidUp: Float = -0.34         // 上まぶたの開き(0に近いほど半目)
-    var lidLow: Float = 0.52
+    var lidLow: Float = 0.60
     var lidRoll: Float = 0.10        // 目尻のつり上がり
     var scars: [[V3]] = []           // 傷あと(左右非対称)
     var nose = V3(0, -0.08, 1.5)
@@ -1006,6 +1064,7 @@ nonisolated struct HeadDesign: Sendable {
     var noseColor = V3(0.03, 0.025, 0.025)
     var mouth: [V3] = []             // 片側の口の線(中央→外)
     var fur: Float = 0.12
+    var lay: Float = 0.9             // 毛の寝かせ具合
     var lo = V3(-1.45, -1.25, -1.4), hi = V3(1.45, 1.75, 1.75)
     var lidColor = V3(0.2, 0.12, 0.06)
     var bigEar = false
@@ -1043,13 +1102,13 @@ nonisolated enum Zoo {
             ball(v3(0.36, 0.33, 0.70), v3(0.24, 0.10, 0.14), 0.18, rot: v3(0, 20, -12), m: true)
             ball(v3(0.78, 0.86, -0.18), v3(0.34, 0.34, 0.18), 0.10, rot: v3(0, 18, -20), m: true)
             ball(v3(0.80, 0.86, 0.04), v3(0.21, 0.21, 0.13), 0.06, rot: v3(0, 18, -20), m: true, tag: 1, cut: true)
-            h.eye = v3(0.35, 0.12, 0.82); h.eyeR = 0.118
+            h.eye = v3(0.35, 0.12, 0.82); h.eyeR = 0.150
             h.nose = v3(0, -0.10, panda ? 1.27 : 1.40); h.noseSize = v3(0.17, 0.12, 0.11)
             h.mouth = [v3(0, -0.22, 1.42), v3(0, -0.40, 1.36), v3(0.10, -0.46, 1.28), v3(0.24, -0.44, 1.12), v3(0.34, -0.36, 0.95)]
             h.fur = panda ? 0.15 : 0.16
             h.iris = panda ? v3(0.16, 0.09, 0.05) : v3(0.42, 0.22, 0.08)
-            h.pupil = 0.60
-            h.lidUp = panda ? -0.46 : -0.30
+            h.pupil = 0.52
+            h.lidUp = panda ? -0.54 : -0.42
             h.lidRoll = panda ? -0.10 : 0.02
             h.headScale = 1.06
             h.lidColor = panda ? rgb(0x0E0D0E) : rgb(0x24140B)
@@ -1083,9 +1142,9 @@ nonisolated enum Zoo {
                 ball(v3(-0.86, 1.02, -0.12), v3(0.13, 0.07, 0.30), 0.03, rot: v3(0, 0, 28), cut: true)    // 欠けた耳
                 h.scars = [[v3(-0.20, 0.52, 0.80), v3(-0.30, 0.30, 0.86), v3(-0.38, 0.05, 0.84), v3(-0.46, -0.22, 0.66)]]
             }
-            h.eye = v3(0.33, 0.11, 0.76); h.eyeR = 0.118; h.eyeTurn = 22
+            h.eye = v3(0.33, 0.11, 0.76); h.eyeR = 0.158; h.eyeTurn = 22
             h.slitPupil = fox; h.pupil = fox ? 0.42 : 0.46
-            h.lidUp = fox ? -0.22 : -0.26; h.lidRoll = 0.24
+            h.lidUp = fox ? -0.36 : -0.32; h.lidRoll = 0.30
             h.fur = fox ? 0.15 : 0.19
             h.lidColor = fox ? rgb(0x5A1A24) : rgb(0x1C1B1C)
             h.pawColor = fox ? rgb(0x1E1210) : rgb(0x6B6864)
@@ -1114,13 +1173,13 @@ nonisolated enum Zoo {
             } else if lion {
                 h.scars = [[v3(-0.24, 0.24, 0.98), v3(-0.02, 0.16, 1.10), v3(0.22, 0.02, 1.02)]]
             }
-            h.eye = v3(0.35, 0.11, 0.82); h.eyeR = 0.128; h.eyeTurn = 16
+            h.eye = v3(0.35, 0.11, 0.82); h.eyeR = 0.168; h.eyeTurn = 16
             h.nose = v3(0, -0.03, 1.31); h.noseSize = v3(0.15, 0.095, 0.09)
             h.noseColor = dark ? rgb(0x0C0A0B) : rgb(0x8A4A44)
             h.mouth = [v3(0, -0.12, 1.36), v3(0, -0.27, 1.32), v3(0.12, -0.37, 1.28), v3(0.28, -0.36, 1.12), v3(0.40, -0.28, 0.95)]
             h.iris = dark ? v3(0.72, 0.78, 0.16) : (lion ? v3(0.80, 0.52, 0.12) : v3(0.84, 0.60, 0.14))
-            h.pupil = 0.44
-            h.lidUp = -0.24; h.lidRoll = 0.20
+            h.pupil = 0.40
+            h.lidUp = -0.36; h.lidRoll = 0.26
             h.fur = dark ? 0.085 : 0.12
             h.lidColor = dark ? rgb(0x0F4A3A) : rgb(0x120D0B)
             h.pawColor = dark ? rgb(0x17161A) : (lion ? rgb(0xB9864B) : rgb(0xC8702A))
@@ -1133,12 +1192,12 @@ nonisolated enum Zoo {
             ball(v3(0.42, 0.30, 0.56), v3(0.24, 0.10, 0.16), 0.18, rot: v3(0, 34, -8), m: true)
             ball(v3(0.38, 1.36, -0.26), v3(0.23, 0.86, 0.13), 0.14, rot: v3(-6, 0, -9), m: true)
             ball(v3(0.39, 1.38, -0.12), v3(0.135, 0.70, 0.09), 0.05, rot: v3(-6, 0, -9), m: true, tag: 1, cut: true)
-            h.eye = v3(0.45, 0.12, 0.66); h.eyeR = 0.155; h.eyeTurn = 34
+            h.eye = v3(0.45, 0.12, 0.66); h.eyeR = 0.200; h.eyeTurn = 34
             h.nose = v3(0, -0.07, 1.09); h.noseSize = v3(0.09, 0.06, 0.06)
             h.noseColor = rgb(0xC98C88)
             h.mouth = [v3(0, -0.12, 1.12), v3(0, -0.28, 1.09), v3(0.09, -0.34, 1.05), v3(0.20, -0.32, 0.95)]
             h.iris = v3(0.30, 0.13, 0.07); h.pupil = 0.70
-            h.lidUp = -0.52; h.lidRoll = -0.05
+            h.lidUp = -0.66; h.lidRoll = -0.05
             h.fur = 0.13
             h.hi = v3(1.45, 2.4, 1.45)
             h.bigEar = true
@@ -1159,7 +1218,7 @@ nonisolated enum Zoo {
         switch a {
         case .bear:
             c = mixv(rgb(0x5A351D), rgb(0x3B2112), smooth(0.1, 0.9, p.y + grain))
-            let m = smooth(0.95, 1.15, p.z) * smooth(0.12, -0.05, p.y - 0.02)
+            let m = smooth(0.86, 1.08, p.z) * smooth(0.12, -0.05, p.y - 0.02)
             c = mixv(c, rgb(0xA98258), m)
             if tag == 1 { c = rgb(0x6B4A33) }
         case .panda:
@@ -1186,7 +1245,7 @@ nonisolated enum Zoo {
             if tag == 1 { c = rgb(0xB9AFA5) }
         case .tiger:
             c = mixv(rgb(0xD9782A), rgb(0xB85E1C), smooth(0.0, 0.9, p.y))
-            let white = max(smooth(0.02, -0.16, p.y + 0.16 - ax * 0.05) * smooth(0.1, 0.5, p.z),
+            let white = max(smooth(0.05, -0.07, p.y + 0.10 - ax * 0.05) * smooth(0.1, 0.5, p.z),
                             smooth(0.26, 0.14, vlen(V3(e.x, e.y - 0.17, e.z * 0.7))),
                             smooth(0.75, 0.95, ax) * smooth(0.25, -0.05, p.y) * smooth(-0.2, 0.2, p.z))
             c = mixv(c, rgb(0xF1EADF), white)
@@ -1209,7 +1268,7 @@ nonisolated enum Zoo {
             if tag == 1 { c = rgb(0xE9DCCB) }
         case .lion:
             c = mixv(rgb(0xC9985C), rgb(0xA9763C), smooth(0.1, 0.8, p.y))
-            let pale = smooth(-0.02, -0.18, p.y + 0.02) * smooth(0.6, 0.9, p.z)
+            let pale = smooth(0.05, -0.07, p.y + 0.09) * smooth(0.6, 0.9, p.z)
             c = mixv(c, rgb(0xEFE0C6), pale)
             if tag == 3 {
                 let far = smooth(0.75, 1.35, vlen(V3(p.x, p.y * 0.9, 0)))
@@ -1228,7 +1287,7 @@ nonisolated enum Zoo {
             if p.y > 1.7 { c = mixv(c, rgb(0x8E7866), smooth(1.8, 2.15, p.y)) }
         }
         // 目のふち
-        if a != .panda { c = mixv(h.lidColor, c, smooth(h.eyeR * 1.05, h.eyeR * 1.45, eyeD)) }
+        if a != .panda { c = mixv(h.lidColor, c, smooth(h.eyeR * 0.84, h.eyeR * 1.10, eyeD)) }
         // 傷あと: 毛が抜けて地肌が見える
         c = mixv(rgb(0x8A544C), c, smooth(0.022, 0.065, scarDistance(p, h)))
         // 個体差のような微妙なムラ
@@ -1249,7 +1308,7 @@ nonisolated enum Zoo {
     /// 毛の長さの倍率
     static func furMask(_ a: Animal, _ p: V3, _ tag: Int, _ h: HeadDesign) -> Float {
         let q = V3(abs(p.x), p.y, p.z)
-        var f = smooth(h.eyeR * 0.95, h.eyeR * 2.4, vlen(q - h.eye))
+        var f = smooth(h.eyeR * 0.80, h.eyeR * 1.75, vlen(q - h.eye))
         f *= smooth(h.noseSize.x * 1.0, h.noseSize.x * 3.6, vlen(q - h.nose))
         f *= smooth(0.03, 0.13, scarDistance(p, h))
         if tag == 2 { f *= 0.55 }
@@ -1261,6 +1320,11 @@ nonisolated enum Zoo {
             f *= 1 + 0.9 * smooth(0.55, 0.9, q.x) * smooth(0.2, -0.3, p.y)
         }
         return f
+    }
+
+    /// 毛束ごとの長さのばらつき
+    static func tuft(_ p: V3) -> Float {
+        0.72 + 0.34 * Noise.value(p.x * 8 + 60, p.y * 8 + p.z * 5 + 60, seed: 12) + 0.28 * Noise.value(p.x * 19 + 60, p.y * 19 - p.z * 13 + 90, seed: 13)
     }
 
     /// 毛の流れ(後ろ・下へ)
@@ -1304,8 +1368,84 @@ nonisolated extension Shape {
     }
     /// 軸の向きに置いた円盤
     static func disc(_ c: V3, axis: V3, _ r: Float, _ h: Float, seg: Int = 28) -> MeshData {
+        turned(c, axis: axis, [(0, 0), (r, 0), (r, h * 0.8), (r * 0.93, h), (0, h)], seg: seg)
+    }
+
+    /// 平たい帯(指輪・革ベルト・王冠の台など)
+    static func band(_ c: V3, axis: V3, _ R: Float, _ w: Float, _ thick: Float, seg: Int = 48) -> MeshData {
+        turned(c, axis: axis, [(R, -w), (R + thick * 0.8, -w), (R + thick, -w * 0.8), (R + thick, w * 0.8), (R + thick * 0.8, w), (R, w), (R, -w)], seg: seg)
+    }
+
+    /// 角の丸い直方体。s,u,ax は互いに直交する向き
+    static func block(_ c: V3, _ s: V3, _ u: V3, _ ax: V3, _ half: V3, bevel: Float) -> MeshData {
+        var m = eyeball(6)
+        func f(_ x: Float, _ h: Float) -> Float { (x > 0.12 ? 1 : (x < -0.12 ? -1 : 0)) * max(0, h - bevel) + x * bevel }
+        for i in 0..<m.count {
+            let n = m.n(i)
+            let q = c + s * f(n.x, half.x) + u * f(n.y, half.y) + ax * f(n.z, half.z)
+            let k = vnorm(s * n.x + u * n.y + ax * n.z)
+            m.pos[i * 3] = q.x; m.pos[i * 3 + 1] = q.y; m.pos[i * 3 + 2] = q.z
+            m.nrm[i * 3] = k.x; m.nrm[i * 3 + 1] = k.y; m.nrm[i * 3 + 2] = k.z
+        }
+        return m
+    }
+
+    /// 1つずつかみ合う鎖
+    static func chain(_ pts: [V3], link: Float, wire: Float) -> MeshData {
+        var m = MeshData()
+        var acc: Float = 0, next: Float = 0, k = 0
+        for (a, b) in zip(pts, pts.dropFirst()) {
+            let l = vlen(b - a), d = vnorm(b - a)
+            let (s, u) = basis(d)
+            while next <= acc + l {
+                let c = a + d * (next - acc)
+                let side = k % 2 == 0 ? vnorm(s + u) : vnorm(s - u)
+                let loop = (0...10).map { i -> V3 in
+                    let q = Float(i) / 10 * 2 * .pi
+                    return c + d * (cos(q) * link * 0.74) + side * (sin(q) * link * 0.46)
+                }
+                m.append(tube(loop, radius: { _ in wire }, sides: 6))
+                next += link * 0.98
+                k += 1
+            }
+            acc += l
+        }
+        return m
+    }
+
+    /// ブリリアントカットの石(面ごとに平らな法線)
+    static func brilliant(_ c: V3, axis: V3, _ r: Float, tall: Float = 1) -> MeshData {
         let ax = vnorm(axis), (s, u) = basis(ax)
-        var m = lathe([(0, 0), (r, 0), (r, h * 0.8), (r * 0.93, h), (0, h)], sides: seg)
+        func at(_ k: Float, _ rad: Float, _ h: Float) -> V3 {
+            let q = k / 8 * 2 * .pi
+            return c + s * (cos(q) * rad * r) + u * (sin(q) * rad * r * tall) + ax * (h * r)
+        }
+        var m = MeshData()
+        let core = c + ax * (r * 0.05)
+        func tri(_ a: V3, _ b: V3, _ d: V3) {
+            var n = vnorm(vcross(b - a, d - a)), q = (a, b, d)
+            if vdot(n, (a + b + d) / 3 - core) < 0 { n = n * -1; q = (a, d, b) }
+            let i = m.add(q.0, n, 0.5, 0.5)
+            m.add(q.1, n, 0.5, 0.5); m.add(q.2, n, 0.5, 0.5)
+            m.idx += [i, i + 1, i + 2]
+        }
+        let top = c + ax * (r * 0.46), tip = c - ax * (r * 0.55)
+        for i in 0..<8 {
+            let k = Float(i)
+            tri(top, at(k, 0.52, 0.46), at(k + 1, 0.52, 0.46))
+            tri(at(k, 0.52, 0.46), at(k + 1, 0.52, 0.46), at(k + 0.5, 0.80, 0.27))
+            tri(at(k, 0.52, 0.46), at(k - 0.5, 0.80, 0.27), at(k + 0.5, 0.80, 0.27))
+            tri(at(k - 0.5, 0.80, 0.27), at(k + 0.5, 0.80, 0.27), at(k, 1, 0))
+            tri(at(k + 0.5, 0.80, 0.27), at(k, 1, 0), at(k + 1, 1, 0))
+            tri(at(k, 1, 0), at(k + 1, 1, 0), tip)
+        }
+        return m
+    }
+
+    /// 軸の向きに置いた回転体
+    static func turned(_ c: V3, axis: V3, _ prof: [(r: Float, y: Float)], seg: Int = 28) -> MeshData {
+        let ax = vnorm(axis), (s, u) = basis(ax)
+        var m = lathe(prof, sides: seg)
         for i in 0..<m.count {
             let p = m.p(i), n = m.n(i)
             let q = c + s * p.x + ax * p.y - u * p.z, k = s * n.x + ax * n.y - u * n.z
@@ -1318,7 +1458,7 @@ nonisolated extension Shape {
 
 /// 傷・宝飾品・時計などを仕立てる
 nonisolated enum Jeweler {
-    static let gold = 0xE8B64C, rose = 0xE0A080, steel = 0xB8C0C8, pearl = 0xF6EEE4, ruby = 0xB00D24, jade = 0x2E9C6A, emerald = 0x0B8F5E
+    static let gold = 0xE3B25A, rose = 0xDDA488, steel = 0xC4C9CE, pearl = 0xF6EEE4, ruby = 0xB00D24, jade = 0x2E9C6A, emerald = 0x0B8F5E
 
     static func make(_ a: Animal, _ d: HeadDesign, head: Clay, body: Clay, bulk b: Float) -> [Gear] {
         var out: [Gear] = []
@@ -1335,13 +1475,16 @@ nonisolated enum Jeweler {
         // まつげ(まぶたと一緒に動く)
         if a.female {
             var m = MeshData()
-            for k in 0..<7 {
-                let t = Float(k) / 6 * 2 - 1, an = t * 1.05
-                let e = V3(sin(an), 0.03, cos(an)), o = V3(sin(an * 1.25), 0, cos(an * 1.1))
-                m.append(Shape.tube([e, e + o * 0.20 + V3(0, -0.02, 0), e + o * 0.38 + V3(t * 0.08, 0.10, 0), e + o * 0.48 + V3(t * 0.14, 0.24, 0)],
-                                    radius: { 0.042 * (1.05 - $0) }, sides: 5))
+            for k in 0..<17 {
+                let t = Float(k) / 16 * 2 - 1, an = t * 1.18
+                let long = 0.62 + 0.38 * sin((Float(k) / 16 * 0.75 + 0.25) * .pi)
+                let e = V3(sin(an), -0.02, cos(an)), o = V3(sin(an * 1.3), 0, cos(an * 1.05))
+                m.append(Shape.tube((0...5).map { i in
+                    let q = Float(i) / 5
+                    return e + o * (0.42 * long * q) + V3(t * 0.10 * q * q, (-0.05 * q + 0.30 * q * q) * long, 0)
+                }, radius: { 0.020 * (1.04 - $0) }, sides: 5))
             }
-            add(.lids, m, 0x0A0708, 0.5, 0)
+            add(.lids, m, 0x070506, 0.45, 0)
         }
         /// 首から胸へ垂れる線
         func necklace(_ yTop: Float, _ drop: Float, _ lift: Float, _ n: Int = 40) -> [V3] {
@@ -1351,34 +1494,125 @@ nonisolated enum Jeweler {
             }
         }
         func chest(_ x: Float, _ y: Float, _ lift: Float) -> V3 { body.snap(V3(x, y, 0.06 * b), lift: lift) }
-        func gem(_ p: Gear.Place, _ c: V3, _ r: Float, _ color: Int, _ s: Float = 1) {
-            add(p, Shape.ball(c, V3(r, r * 1.25, r * 0.7) * s, seg: 6), color, 0.06, 0.15, glow: 0.25)
-            add(p, Shape.ring(c, axis: V3(0, 0, 1), r * 1.12 * s, r * 0.18 * s, seg: 20), gold)
+        /// 爪留めの石。周りを小粒の石で囲む
+        func gem(_ p: Gear.Place, _ c: V3, _ r: Float, _ color: Int, axis: V3 = V3(0, 0.12, 1), metal: Int = gold, tall: Float = 1.2, halo: Bool = false) {
+            let ax = vnorm(axis), (s, u) = Shape.basis(ax)
+            add(p, Shape.brilliant(c + ax * (r * 0.25), axis: ax, r, tall: tall), color, 0.05, 0.72, glow: 0.10)
+            var seat = Shape.turned(c, axis: ax, [(r * 0.55, -r * 0.35), (r * 0.98, r * 0.05), (r * 1.04, r * 0.16), (r * 0.94, r * 0.16)], seg: 24)
+            for i in 0..<4 {
+                let q = (Float(i) + 0.5) / 4 * 2 * .pi
+                let e = c + s * (cos(q) * r * 0.98) + u * (sin(q) * r * 0.98 * tall)
+                seat.append(Shape.ball(e + ax * (r * 0.32), V3(r, r, r) * 0.13, seg: 5))
+            }
+            add(p, seat, metal, 0.17)
+            if halo {
+                var stones = MeshData(), beads = MeshData()
+                for i in 0..<14 {
+                    let q = Float(i) / 14 * 2 * .pi
+                    let e = c + s * (cos(q) * r * 1.32) + u * (sin(q) * r * 1.32 * tall)
+                    stones.append(Shape.brilliant(e + ax * (r * 0.06), axis: ax, r * 0.24))
+                    beads.append(Shape.ball(e, V3(r, r, r) * 0.27, seg: 5))
+                }
+                add(p, stones, 0xF2F6F8, 0.04, 0.85, glow: 0.12)
+                add(p, beads, metal, 0.2)
+            }
         }
         let elbow = V3(0.285 * b, 0.015, 0.02), wrist = V3(0.150, 0.035, 0.185), along = vnorm(wrist - elbow)
-        func watch(_ case_: Int, _ strap: Int, _ size: Float, strapMetal: Float) {
+        func watch(_ case_: Int, _ strap: Int, _ size: Float, steelBand: Bool, dial: Int, bezel: Int? = nil) {
             let c = wrist + along * 0.022
-            let up = vnorm(V3(0, 1, 0) - along * along.y), (sd, _) = (vcross(along, up), 0)
-            for k in [-1.0, 0, 1.0] as [Float] { add(.leftArm, Shape.ring(c + along * (k * 0.006 * size), axis: along, 0.0495, 0.0052), strap, strapMetal > 0 ? 0.25 : 0.5, strapMetal) }
-            let f = c + up * 0.049
-            add(.leftArm, Shape.disc(f, axis: up, 0.0235 * size, 0.0085), case_, 0.16)
-            add(.leftArm, Shape.disc(f + up * 0.0084, axis: up, 0.0195 * size, 0.0008), 0x10131C, 0.15, 0.1)
-            let z = f + up * 0.0098
+            let up = vnorm(V3(0, 1, 0) - along * along.y), sd = vcross(along, up)
+            func round(_ q: Float) -> V3 { up * cos(q) + sd * sin(q) }
+            if steelBand {
+                // 三列リンクのブレス
+                var mid = MeshData(), side = MeshData()
+                for i in 0..<26 {
+                    let q = Float(i) / 26 * 2 * .pi
+                    if abs(q) < 0.40 || abs(q - 2 * .pi) < 0.40 { continue }
+                    let o = round(q), tan = vcross(along, o)
+                    mid.append(Shape.block(c + o * 0.0485, tan, along, o, V3(0.0053, 0.0042 * size, 0.0021), bevel: 0.0012))
+                    for k in [Float(-1), 1] {
+                        side.append(Shape.block(c + o * 0.0480 + along * (k * 0.0085 * size), tan, along, o, V3(0.0053, 0.0040 * size, 0.0019), bevel: 0.0012))
+                    }
+                }
+                add(.leftArm, mid, strap, 0.14)
+                add(.leftArm, side, strap, 0.36)
+            } else {
+                add(.leftArm, Shape.band(c, axis: along, 0.0465, 0.0095 * size, 0.0026), strap, 0.55, 0)
+                var stitch = MeshData()
+                for i in 0..<34 {
+                    let o = round(0.45 + Float(i) / 33 * (2 * .pi - 0.9)), tan = vcross(along, o)
+                    for k in [Float(-1), 1] {
+                        let e = c + o * 0.0493 + along * (k * 0.0072 * size)
+                        stitch.append(Shape.tube([e - tan * 0.0018, e + tan * 0.0018], radius: { _ in 0.0005 }, sides: 5))
+                    }
+                }
+                add(.leftArm, stitch, 0xD9C7A2, 0.8, 0)
+            }
+            let f = c + up * 0.0475, r = 0.0225 * size
+            // ケースとラグ
+            var body = Shape.turned(f, axis: up, [(0, 0), (r * 0.90, 0), (r, 0.0018), (r * 1.02, 0.0050), (r * 0.98, 0.0072), (r * 0.94, 0.0078)], seg: 40)
+            for i in [Float(-1), 1] {
+                for k in [Float(-1), 1] {
+                    let lug = f + sd * (i * r * 1.02) + along * (k * r * 0.52) + up * 0.0020
+                    body.append(Shape.block(lug, sd, along, up, V3(0.0046, 0.0026, 0.0022) * size, bevel: 0.0010))
+                }
+            }
+            add(.leftArm, body, case_, 0.24)
+            // ぎざぎざのベゼルと竜頭
+            add(.leftArm, Shape.turned(f, axis: up, [(r * 0.96, 0.0066), (r * 0.97, 0.0092), (r * 0.90, 0.0102), (r * 0.80, 0.0096), (r * 0.79, 0.0084)], seg: 40), bezel ?? case_, 0.10, bezel == nil ? 1 : 0.4)
+            var mill = MeshData()
+            for i in 0..<44 { let q = Float(i) / 44 * 2 * .pi; mill.append(Shape.ball(f + (sd * sin(q) + along * cos(q)) * (r * 0.985) + up * 0.0080, V3(0.0009, 0.0011, 0.0009) * size, seg: 4)) }
+            add(.leftArm, mill, case_, 0.2)
+            add(.leftArm, Shape.turned(f + along * (r * 1.0) + up * 0.0045, axis: along, [(0, 0), (0.0026, 0), (0.0028, 0.0010), (0.0028, 0.0034), (0.0020, 0.0042), (0, 0.0042)], seg: 14), case_, 0.2)
+            // 文字盤
+            add(.leftArm, Shape.disc(f + up * 0.0080, axis: up, r * 0.80, 0.0006), dial, 0.30, 0.55)
+            let z = f + up * 0.0090
+            var marks = MeshData()
             for h in 0..<12 {
-                let q = Float(h) / 12 * 2 * .pi, r = 0.0165 * size
-                add(.leftArm, Shape.ball(z + (sd * sin(q) + along * cos(q)) * r, V3(0.0011, 0.0007, 0.0011) * size, seg: 4), 0xF2E6C4, 0.3, 0.3, glow: 0.3)
+                let q = Float(h) / 12 * 2 * .pi, o = sd * sin(q) + along * cos(q)
+                let big = h % 3 == 0
+                marks.append(Shape.block(z + o * (r * 0.66), o, vcross(up, o), up, V3(big ? 0.0021 : 0.0014, big ? 0.0008 : 0.0005, 0.0004) * size, bevel: 0.0003))
             }
-            for (q, l) in [(Float(-1.0), Float(0.010)), (1.05, 0.0145)] {
-                add(.leftArm, Shape.tube([z, z + (sd * sin(q) + along * cos(q)) * l * size], radius: { _ in 0.0009 * size }, sides: 5), 0xF2E6C4, 0.3, 0.3, glow: 0.3)
+            for h in 0..<60 { let q = Float(h) / 60 * 2 * .pi; marks.append(Shape.ball(z + (sd * sin(q) + along * cos(q)) * (r * 0.765), V3(0.00022, 0.00022, 0.00022) * size, seg: 3)) }
+            for (q, l, w) in [(Float(-1.0), Float(0.45), Float(0.0009)), (1.05, 0.66, 0.0007)] {
+                let o = sd * sin(q) + along * cos(q)
+                marks.append(Shape.block(z + o * (r * l * 0.42) + up * 0.0006, o, vcross(up, o), up, V3(r * l * 0.55, w, 0.0003), bevel: 0.0003))
             }
+            marks.append(Shape.ball(z + up * 0.0008, V3(0.0012, 0.0008, 0.0012), seg: 5))
+            add(.leftArm, marks, 0xF4E9CC, 0.18, 0.9, glow: 0.10)
+            // 風防ガラス
+            add(.leftArm, Shape.turned(f, axis: up, [(r * 0.80, 0.0094), (r * 0.62, 0.0106), (r * 0.32, 0.0113), (0.00001, 0.0115)], seg: 30), 0xDCE8F0, 0.03, 0, alpha: 0.10)
         }
         func fingerRing(_ color: Int, _ stone: Int?) {
-            let c = wrist + V3(-0.0145, -0.012, 0.120)
-            add(.rightArm, Shape.ring(c, axis: V3(-0.17, -0.35, 1), 0.0235, 0.0040, seg: 24), color)
-            if let s = stone { add(.rightArm, Shape.ball(c + V3(0, 0.026, 0.006), V3(0.0085, 0.006, 0.0085), seg: 6), s, 0.06, 0.1, glow: 0.3) }
+            let c = wrist + V3(-0.0145, -0.012, 0.120), ax = V3(-0.17, -0.35, 1)
+            add(.rightArm, Shape.band(c, axis: ax, 0.0212, 0.0036, 0.0022, seg: 32), color, 0.17)
+            for k in [Float(-1), 1] { add(.rightArm, Shape.ring(c + vnorm(ax) * (k * 0.0036), axis: ax, 0.0232, 0.0008, seg: 30), color, 0.12) }
+            let top = c + vnorm(V3(0, 1, 0.35)) * 0.0245
+            if let s = stone { gem(.rightArm, top, 0.0078, s, axis: V3(0, 1, 0.5), metal: color, tall: 1.15, halo: true) } else {
+                add(.rightArm, Shape.block(top - V3(0, 0.0015, 0), V3(1, 0, 0), vnorm(V3(0, 0.35, -1)), vnorm(V3(0, 1, 0.35)), V3(0.0085, 0.0070, 0.0022), bevel: 0.0014), color, 0.28)
+                add(.rightArm, Shape.block(top + V3(0, 0.0005, 0), V3(1, 0, 0), vnorm(V3(0, 0.35, -1)), vnorm(V3(0, 1, 0.35)), V3(0.0058, 0.0045, 0.0012), bevel: 0.0008), 0x0D0E11, 0.08, 0.2)
+            }
         }
-        func bangle(_ color: Int, _ k: Float, _ r: Float, _ metal: Float, _ rough: Float) {
-            add(.rightArm, Shape.ring(wrist + along * k, axis: along + V3(0, 0.12, 0), 0.0515, r), color, rough, metal)
+        /// 彫りの入った腕輪
+        func bangle(_ color: Int, _ k: Float, _ r: Float, _ metal: Float, _ rough: Float, twist: Bool = false, stones: Int? = nil) {
+            let c = wrist + along * k, ax = vnorm(along + V3(0, 0.12, 0)), (s, u) = Shape.basis(ax)
+            if twist {
+                for p in [Float(0), .pi] {
+                    let pts = (0...110).map { i -> V3 in
+                        let q = Float(i) / 110 * 2 * .pi, w = q * 15 + p
+                        return c + (s * cos(q) + u * sin(q)) * (0.0468 + r * 0.55 * cos(w)) + ax * (r * 0.55 * sin(w))
+                    }
+                    add(.rightArm, Shape.tube(pts, radius: { _ in r * 0.62 }, sides: 7), color, rough, metal)
+                }
+            } else { add(.rightArm, Shape.ring(c, axis: ax, 0.0468, r, seg: 56), color, rough, metal) }
+            if let g = stones {
+                var m = MeshData()
+                for i in 0..<34 {
+                    let q = Float(i) / 34 * 2 * .pi, o = s * cos(q) + u * sin(q)
+                    m.append(Shape.brilliant(c + o * (0.0468 + r * 0.85), axis: o, r * 0.80))
+                }
+                add(.rightArm, m, g, 0.04, 0.85, glow: 0.10)
+            }
         }
         func earring(_ p: V3, both: Bool = true, _ f: (V3, Float) -> Void) {
             for s in both ? [Float(1), -1] : [Float(1)] {
@@ -1390,100 +1624,168 @@ nonisolated enum Jeweler {
         switch a {
         case .bear:
             // 片眼鏡と鎖
-            let t = d.eyeTurn * .pi / 180, ax = V3(sin(t), 0.02, cos(t))
-            let c = head.snap(d.eye) + ax * 0.13
-            add(.head, Shape.ring(c, axis: ax, 0.215, 0.020, seg: 44), gold, 0.16)
-            add(.head, Shape.disc(c - ax * 0.004, axis: ax, 0.205, 0.006), 0xDDEBF0, 0.02, 0, alpha: 0.16)
-            let from = c + V3(0.20, -0.06, -0.05)
-            add(.head, Shape.tube((0...14).map { i in let u = Float(i) / 14; return from + V3(0.42 * u, -0.62 * sin(u * .pi * 0.62), -0.40 * u) }, radius: { _ in 0.010 }, sides: 5), gold)
+            let t = d.eyeTurn * .pi / 180, ax = vnorm(V3(sin(t), 0.02, cos(t)))
+            let c = head.snap(d.eye) + ax * 0.15
+            add(.head, Shape.turned(c, axis: ax, [(0.205, -0.018), (0.236, -0.018), (0.242, 0), (0.236, 0.018), (0.205, 0.018), (0.205, -0.018)], seg: 56), gold, 0.15)
+            var knurl = MeshData()
+            let (s, u) = Shape.basis(ax)
+            for i in 0..<64 { let q = Float(i) / 64 * 2 * .pi; knurl.append(Shape.ball(c + (s * cos(q) + u * sin(q)) * 0.240, V3(0.007, 0.007, 0.007), seg: 4)) }
+            add(.head, knurl, gold, 0.2)
+            add(.head, Shape.turned(c, axis: ax, [(0.207, 0), (0.15, 0.012), (0.08, 0.019), (0.0001, 0.021)], seg: 40), 0xDDEBF0, 0.02, 0, alpha: 0.10)
+            let from = c + V3(0.22, -0.07, -0.05)
+            add(.head, Shape.ring(from, axis: V3(0, 0, 1), 0.026, 0.008, seg: 18), gold)
+            add(.head, Shape.chain((0...26).map { i in let q = Float(i) / 26; return from + V3(0.40 * q, -0.66 * sin(q * .pi * 0.62), -0.44 * q) }, link: 0.034, wire: 0.0055), gold, 0.18)
             // 懐中時計の鎖
-            add(.body, Shape.tube((0...18).map { i in let u = Float(i) / 18; return chest((-0.005 - 0.085 * u) * b, -0.055 - 0.035 * sin(u * .pi), 0.004) }, radius: { _ in 0.0024 }, sides: 6), gold)
+            add(.body, Shape.chain((0...24).map { i in let q = Float(i) / 24; return chest((-0.005 - 0.085 * q) * b, -0.055 - 0.035 * sin(q * .pi), 0.004) }, link: 0.0072, wire: 0.0011), gold, 0.18)
             fingerRing(gold, ruby)
         case .fox:
-            earring(v3(0.66, 0.52, 0.02)) { p, s in add(.head, Shape.ring(p + V3(0.05 * s, -0.17, 0.02), axis: V3(1, 0, 0.55 * s), 0.15, 0.020, seg: 32), gold) }
-            for y in [Float(0.196), 0.206] { add(.body, Shape.tube(necklace(y, 0.028, 0.006), radius: { _ in 0.0042 }, sides: 8), gold) }
-            gem(.body, chest(0, 0.158, 0.010), 0.0125, ruby)
-            bangle(gold, 0.012, 0.0032, 1, 0.18); bangle(gold, 0.022, 0.0032, 1, 0.18); bangle(rose, 0.032, 0.0032, 1, 0.2)
+            earring(v3(0.66, 0.52, 0.02)) { p, s in
+                add(.head, Shape.ring(p + V3(0.05 * s, -0.17, 0.02), axis: V3(1, 0, 0.55 * s), 0.15, 0.017, seg: 40), gold, 0.13)
+                gem(.head, p + V3(0.05 * s, -0.36, 0.03), 0.042, ruby)
+            }
+            // 二連の首飾り: 編み鎖+石のしずく
+            add(.body, Shape.chain(necklace(0.208, 0.026, 0.005, 90), link: 0.0086, wire: 0.0014), gold, 0.16)
+            let line = necklace(0.196, 0.034, 0.006, 72)
+            add(.body, Shape.tube(line, radius: { _ in 0.0019 }, sides: 7), gold, 0.14)
+            for i in stride(from: 26, through: 46, by: 4) where i != 34 && i != 38 { gem(.body, line[i] + V3(0, -0.006, 0.002), 0.0048, ruby) }
+            gem(.body, chest(0, 0.150, 0.008), 0.0105, ruby, halo: true)
+            bangle(gold, 0.012, 0.0030, 1, 0.16, twist: true); bangle(gold, 0.021, 0.0024, 1, 0.14, stones: 0xF2F6F8); bangle(rose, 0.030, 0.0030, 1, 0.18, twist: true)
             fingerRing(gold, ruby)
         case .wolf:
-            earring(v3(0.74, 0.98, 0.02), both: false) { p, _ in add(.head, Shape.ring(p, axis: V3(0.3, 1, 0), 0.075, 0.018, seg: 24), steel) }
-            watch(steel, steel, 1.12, strapMetal: 1)
+            earring(v3(0.74, 0.98, 0.02), both: false) { p, _ in
+                add(.head, Shape.ring(p, axis: V3(0.3, 1, 0), 0.075, 0.016, seg: 26), steel, 0.2)
+                add(.head, Shape.ring(p + V3(-0.02, 0.11, -0.01), axis: V3(0.3, 1, 0), 0.066, 0.012, seg: 26), steel, 0.2)
+            }
+            watch(steel, steel, 1.12, steelBand: true, dial: 0x0E1B33, bezel: 0x12141A)
             fingerRing(steel, nil)
         case .tiger:
-            add(.body, Shape.tube(necklace(0.205, 0.075, 0.007, 60), radius: { 0.0060 + 0.0014 * sin($0 * 260) }, sides: 8), gold, 0.18)
-            add(.body, Shape.disc(chest(0, 0.112, 0.007), axis: V3(0, 0.25, 1), 0.019, 0.005), gold, 0.18)
-            earring(v3(0.92, 0.84, 0.0), both: false) { p, _ in add(.head, Shape.ring(p, axis: V3(0.2, 1, 0), 0.085, 0.022, seg: 24), gold) }
-            watch(gold, gold, 1.2, strapMetal: 1)
-            fingerRing(gold, 0x111114)
+            add(.body, Shape.chain(necklace(0.205, 0.075, 0.008, 120), link: 0.0190, wire: 0.0036), gold, 0.15)
+            // 虎の爪跡を彫ったメダル
+            let c = chest(0, 0.106, 0.008), ax = V3(0, 0.25, 1)
+            add(.body, Shape.turned(c, axis: ax, [(0, 0), (0.021, 0), (0.023, 0.002), (0.022, 0.005), (0.019, 0.0056), (0.018, 0.0040), (0, 0.0040)], seg: 44), gold, 0.17)
+            for i in -1...1 { let x = Float(i) * 0.0065; add(.body, Shape.tube([c + V3(x + 0.004, 0.011, 0.0025), c + V3(x, 0, 0.0052), c + V3(x - 0.004, -0.011, 0.0075)], radius: { 0.0016 * sin(max(0.1, min(0.95, $0)) * .pi) }, sides: 6), 0x241505, 0.5, 0.3) }
+            earring(v3(0.92, 0.84, 0.0), both: false) { p, _ in add(.head, Shape.ring(p, axis: V3(0.2, 1, 0), 0.085, 0.020, seg: 30), gold, 0.14) }
+            watch(gold, gold, 1.2, steelBand: true, dial: 0x101012)
+            fingerRing(gold, 0x15151C)
         case .panda:
-            // 耳元の花
-            let c = head.snap(v3(0.62, 0.72, 0.28), lift: 0.05)
-            let ax = vnorm(V3(0.5, 0.35, 0.8)), (s, u) = Shape.basis(ax)
-            for (n, r, k) in [(6, 0.20, 0xC8142A), (5, 0.12, 0xE8405A)] as [(Int, Float, Int)] {
+            // 牡丹の花: 花びらを一枚ずつ重ねる
+            let c = head.snap(v3(0.62, 0.72, 0.28), lift: 0.05), ax = vnorm(V3(0.5, 0.35, 0.8)), (s, u) = Shape.basis(ax)
+            for (n, len, open, k, turn) in [(8, 0.34, 0.22, 0xA10E20, 0), (7, 0.28, 0.55, 0xC21A2E, 0.4), (6, 0.21, 0.95, 0xD9344A, 0.9), (5, 0.13, 1.35, 0xE85A6C, 0.2)] as [(Int, Float, Float, Int, Float)] {
                 var m = MeshData()
                 for i in 0..<n {
-                    let q = Float(i) / Float(n) * 2 * .pi + r * 4
-                    m.append(Shape.ball(c + (s * cos(q) + u * sin(q)) * r + ax * (0.10 - r * 0.4), V3(0.13, 0.13, 0.055) * (0.6 + r * 2.4), seg: 6))
+                    let q = Float(i) / Float(n) * 2 * .pi + turn, o = s * cos(q) + u * sin(q), side = vcross(ax, o)
+                    m.append(Shape.sheet(nx: 8, nz: 8) { x, y in
+                        let wide = len * 0.62 * pow(sin(min(1, 0.12 + y * 0.80) * .pi * 0.86), 0.6), v = x * 2 - 1
+                        let lift = open * y + 0.35 * y * y
+                        let ruffle = 0.018 * sin(v * 9 + Float(i) * 2) * y * y
+                        return c + o * (len * y * cos(lift)) + ax * (len * y * sin(lift) + wide * v * v * 0.30 + ruffle) + side * (wide * v)
+                    })
                 }
-                add(.head, m, k, 0.6, 0)
+                add(.head, m, k, 0.62, 0)
             }
-            add(.head, Shape.ball(c + ax * 0.12, V3(0.055, 0.055, 0.055), seg: 6), 0xF2C84A, 0.5, 0)
+            var pollen = MeshData()
+            for i in 0..<14 { let q = Float(i) * 2.4, r = 0.012 * Float(i).squareRoot(); pollen.append(Shape.ball(c + (s * cos(q) + u * sin(q)) * r + ax * 0.13, V3(0.012, 0.012, 0.012), seg: 4)) }
+            add(.head, pollen, 0xF2C84A, 0.6, 0)
             earring(v3(0.98, 0.42, 0.10)) { p, s in
-                add(.head, Shape.ball(p + V3(0.03 * s, -0.10, 0.04), V3(0.028, 0.028, 0.028), seg: 6), gold)
-                add(.head, Shape.ball(p + V3(0.03 * s, -0.24, 0.04), V3(0.065, 0.095, 0.065), seg: 8), jade, 0.12, 0.05, glow: 0.15)
+                let o = p + V3(0.03 * s, 0, 0.04)
+                add(.head, Shape.ball(o + V3(0, -0.07, 0), V3(0.030, 0.030, 0.030), seg: 7), gold, 0.15)
+                add(.head, Shape.chain([o + V3(0, -0.08, 0), o + V3(0, -0.17, 0)], link: 0.026, wire: 0.0048), gold, 0.18)
+                add(.head, Shape.turned(o + V3(0, -0.22, 0), axis: V3(0.12 * s, 0, 1), [(0.030, -0.014), (0.072, -0.012), (0.078, 0), (0.072, 0.012), (0.030, 0.014), (0.024, 0), (0.030, -0.014)], seg: 32), jade, 0.10, 0.06, glow: 0.10)
+                var tassel = MeshData()
+                for i in 0..<14 { let q = Float(i) * 2.4, r = 0.010 * Float(i).squareRoot() * 0.7; tassel.append(Shape.tube([o + V3(cos(q) * r * 0.4, -0.30, sin(q) * r * 0.4), o + V3(cos(q) * r, -0.40, sin(q) * r), o + V3(cos(q) * r * 1.2, -0.52, sin(q) * r * 1.2)], radius: { _ in 0.0055 }, sides: 5)) }
+                add(.head, tassel, 0xB4121F, 0.7, 0)
             }
-            bangle(jade, 0.022, 0.0085, 0.05, 0.12)
+            bangle(jade, 0.022, 0.0078, 0.06, 0.10)
+            bangle(gold, 0.036, 0.0026, 1, 0.16, twist: true)
         case .rabbit:
-            // 耳の付け根のリボン
-            let c = head.snap(v3(0.42, 0.86, 0.10), lift: 0.06)
+            // 耳の付け根のサテンリボン
+            let c = head.snap(v3(0.42, 0.86, 0.10), lift: 0.07)
             var bow = MeshData()
             for s in [Float(1), -1] {
-                bow.append(Shape.ball(c + V3(0.17 * s, 0.02, 0), V3(0.16, 0.12, 0.06), seg: 8))
-                bow.append(Shape.ball(c + V3(0.11 * s, -0.17, 0.0), V3(0.05, 0.13, 0.03), seg: 6))
+                // 輪
+                bow.append(Shape.sheet(nx: 10, nz: 22) { x, y in
+                    let v = x * 2 - 1, q = y * 2 * .pi
+                    let open = sin(y * .pi), wide = 0.045 + 0.085 * open
+                    let fold = 0.012 * cos(v * 8) * (1 - open * 0.7)
+                    return c + V3(s * 0.27 * pow(open, 0.75), 0.02 + wide * v + 0.03 * open, 0.055 * sin(q) + fold)
+                })
+                // 垂れ
+                bow.append(Shape.sheet(nx: 8, nz: 12) { x, y in
+                    let v = x * 2 - 1
+                    let cut = y > 0.86 ? abs(v) * 0.05 * (y - 0.86) / 0.14 : 0
+                    return c + V3(s * (0.03 + 0.15 * y) + (0.028 + 0.045 * y) * v, -0.30 * y - cut, 0.02 + 0.022 * sin(y * 7 + v * 2))
+                })
             }
-            bow.append(Shape.ball(c + V3(0, 0, 0.03), V3(0.055, 0.065, 0.06), seg: 6))
-            add(.head, bow, 0xD8506E, 0.45, 0)
-            let line = necklace(0.198, 0.050, 0.008, 46)
+            add(.head, bow, 0xC23A5A, 0.32, 0)
+            add(.head, Shape.ball(c + V3(0, 0.01, 0.035), V3(0.050, 0.058, 0.050), seg: 10), 0xA82C4A, 0.34, 0)
+            gem(.head, c + V3(0, 0.01, 0.092), 0.022, 0xF2F6F8, metal: rose)
             var pearls = MeshData()
-            for p in line.dropLast() { pearls.append(Shape.ball(p, V3(0.0082, 0.0082, 0.0082), seg: 5)) }
-            add(.body, pearls, pearl, 0.16, 0.1)
-            watch(rose, 0x8E3B57, 0.80, strapMetal: 0)
+            let line = necklace(0.198, 0.050, 0.008, 52)
+            for (i, p) in line.dropLast().enumerated() {
+                let r = 0.0060 + 0.0032 * (0.5 - 0.5 * cos(Float(i) / 52 * 2 * .pi))     // 中央ほど大粒
+                pearls.append(Shape.ball(p, V3(r, r, r), seg: 9))
+            }
+            add(.body, pearls, pearl, 0.20, 0.32)
+            earring(v3(0.70, 0.34, 0.10)) { p, _ in add(.head, Shape.ball(p, V3(0.036, 0.036, 0.036), seg: 9), pearl, 0.20, 0.32) }
+            watch(rose, 0x6E2440, 0.80, steelBand: false, dial: 0xF3E6E0)
         case .lion:
             // 斜めにかぶった小さな王冠
             let top = V3(0.10, 1.14, 0.16)
-            var crown = MeshData()
-            for i in 0...60 {
-                let q = Float(i) / 60 * 2 * .pi
-                let spike = abs((Float(i) / 12).truncatingRemainder(dividingBy: 1) * 2 - 1)
-                let h = 0.13 + 0.20 * (1 - spike)
-                let dir = V3(cos(q), 0, sin(q))
-                crown.add(top + dir * 0.36, dir, 0, 0)
-                crown.add(top + dir * (0.36 + 0.05) + V3(-h * 0.12, h, 0), dir, 0, 1)
+            func rim(_ q: Float) -> Float {
+                let k = (q / (2 * .pi) * 5).truncatingRemainder(dividingBy: 1)
+                return 0.15 + 0.21 * pow(1 - abs(k * 2 - 1), 1.35)
             }
-            for i in 0..<UInt32(60) { crown.quad(i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2) }
-            add(.head, crown, gold, 0.18)
-            add(.head, Shape.ring(top + V3(0, 0.02, 0), axis: V3(0, 1, 0), 0.365, 0.030, seg: 48), gold, 0.16)
+            func wall(_ q: Float, _ h: Float, _ out: Float) -> V3 { top + V3(cos(q), 0, sin(q)) * (0.36 + 0.16 * h + out) + V3(-h * 0.12, h, 0) }
+            for out in [Float(0), 0.016] {
+                add(.head, Shape.sheet(nx: 100, nz: 6) { x, y in let q = x * 2 * .pi; return wall(q, rim(q) * y, out) }, gold, 0.20)
+            }
+            // 縁の玉飾りと、台の撚り紋
+            add(.head, Shape.tube((0...150).map { i in let q = Float(i) / 150 * 2 * .pi; return wall(q, rim(q), 0.008) }, radius: { _ in 0.013 }, sides: 7), gold, 0.13)
+            for (y, r) in [(Float(0.0), Float(0.024)), (0.125, 0.015)] { add(.head, Shape.tube((0...60).map { i in wall(Float(i) / 60 * 2 * .pi, y, 0.012) }, radius: { _ in r }, sides: 9), gold, 0.13) }
+            var beads = MeshData()
+            for i in 0..<56 { beads.append(Shape.ball(wall(Float(i) / 56 * 2 * .pi, 0.040, 0.020), V3(0.013, 0.013, 0.013), seg: 5)) }
+            add(.head, beads, gold, 0.16)
+            add(.head, Shape.ball(top + V3(-0.01, 0.07, 0), V3(0.35, 0.20, 0.35), seg: 14), 0x6A0C1A, 0.92, 0)
             for i in 0..<5 {
-                let q = (Float(i) + 0.5) / 5 * 2 * .pi, dir = V3(cos(q), 0, sin(q))
-                add(.head, Shape.ball(top + dir * 0.42 + V3(-0.04, 0.35, 0), V3(0.036, 0.036, 0.036), seg: 6), gold, 0.16)
-                add(.head, Shape.ball(top + dir * 0.385 + V3(0, 0.09, 0), V3(0.036, 0.044, 0.036), seg: 6), i % 2 == 0 ? ruby : emerald, 0.06, 0.1, glow: 0.35)
+                let q = (Float(i) + 0.5) / 5 * 2 * .pi, o = V3(cos(q), 0.1, sin(q))
+                add(.head, Shape.ball(wall(q, rim(q) + 0.035, 0.008), V3(0.036, 0.036, 0.036), seg: 9), pearl, 0.2, 0.3)
+                gem(.head, wall(q, 0.175, 0.024), 0.040, i % 2 == 0 ? ruby : emerald, axis: o, tall: 1.25)
+                gem(.head, wall(q + .pi / 5, 0.083, 0.022), 0.020, 0xF2F6F8, axis: o, tall: 1)
             }
-            watch(gold, 0x3A1D10, 1.25, strapMetal: 0)
+            watch(gold, 0x3A1D10, 1.25, steelBand: false, dial: 0xEFE3C4)
             fingerRing(gold, ruby)
-            // 勲章
+            // 勲章: リボンと放射状の星
             let m = chest(-0.085 * b, 0.030, 0.006)
-            for i in 0..<8 { let q = Float(i) / 8 * 2 * .pi; add(.body, Shape.ball(m + V3(cos(q), sin(q), 0) * 0.012, V3(0.0075, 0.0075, 0.003), seg: 4), gold) }
-            add(.body, Shape.ball(m + V3(0, 0, 0.003), V3(0.009, 0.009, 0.005), seg: 6), ruby, 0.08, 0.1, glow: 0.3)
+            add(.body, Shape.sheet(nx: 6, nz: 6) { x, y in m + V3((x - 0.5) * 0.022, 0.012 + y * 0.030, 0.001 + 0.0015 * sin(x * .pi)) }, 0x8E1424, 0.6, 0)
+            add(.body, Shape.sheet(nx: 2, nz: 6) { x, y in m + V3((x - 0.5) * 0.006, 0.012 + y * 0.030, 0.0030) }, 0xF2ECDE, 0.6, 0)
+            var star = MeshData()
+            for i in 0..<16 {
+                let q = Float(i) / 16 * 2 * .pi, l: Float = i % 2 == 0 ? 0.019 : 0.013, o = V3(cos(q), sin(q), 0), k = V3(-sin(q), cos(q), 0)
+                star.append(Shape.block(m + o * (l * 0.5) + V3(0, 0, 0.002), o, k, V3(0, 0, 1), V3(l * 0.5, 0.0019, 0.0014), bevel: 0.0010))
+            }
+            add(.body, star, gold, 0.18)
+            gem(.body, m + V3(0, 0, 0.004), 0.0072, ruby, tall: 1)
         case .panther:
             earring(v3(0.86, 0.50, 0.12)) { p, s in
-                add(.head, Shape.ball(p + V3(0.02 * s, -0.06, 0.03), V3(0.026, 0.026, 0.026), seg: 6), 0xEDF4F6, 0.05, 0.3, glow: 0.3)
-                add(.head, Shape.tube([p + V3(0.02 * s, -0.06, 0.03), p + V3(0.02 * s, -0.22, 0.03)], radius: { _ in 0.009 }, sides: 5), steel)
-                gem(.head, p + V3(0.02 * s, -0.31, 0.03), 0.070, emerald)
+                let o = p + V3(0.02 * s, -0.06, 0.03)
+                gem(.head, o, 0.026, 0xF2F6F8, metal: steel, tall: 1)
+                add(.head, Shape.chain([o, o + V3(0, -0.15, 0)], link: 0.028, wire: 0.0048), steel, 0.16)
+                gem(.head, o + V3(0, -0.25, 0), 0.056, emerald, metal: steel, tall: 1.35, halo: true)
             }
-            let line = necklace(0.200, 0.062, 0.006, 40)
-            add(.body, Shape.tube(line, radius: { _ in 0.0028 }, sides: 6), steel, 0.15)
-            for i in stride(from: 12, through: 28, by: 4) { gem(.body, line[i] + V3(0, -0.004, 0.003), i == 20 ? 0.0150 : 0.0082, emerald) }
-            bangle(0xEDF4F6, 0.018, 0.0042, 0.8, 0.08); bangle(emerald, 0.029, 0.0036, 0.3, 0.1)
+            // 粒石をつないだ首飾り+しずく形のエメラルド
+            let line = necklace(0.200, 0.062, 0.006, 88)
+            var stones = MeshData()
+            for i in stride(from: 0, to: 88, by: 1) {
+                let p = line[i], out = vnorm(V3(p.x, 0.02, p.z + 0.095))
+                stones.append(Shape.brilliant(p, axis: out, 0.0042))
+            }
+            add(.body, stones, 0xF2F6F8, 0.04, 0.85, glow: 0.10)
+            add(.body, Shape.tube(line, radius: { _ in 0.0024 }, sides: 6), steel, 0.2)
+            for i in stride(from: 26, through: 62, by: 6) {
+                let mid = i == 44
+                gem(.body, line[i] + V3(0, mid ? -0.018 : -0.010, 0.003), mid ? 0.0125 : 0.0066, emerald, metal: steel, tall: 1.35, halo: mid)
+            }
+            bangle(steel, 0.016, 0.0036, 1, 0.12, stones: 0xF2F6F8); bangle(steel, 0.028, 0.0032, 1, 0.12, stones: emerald)
             fingerRing(steel, emerald)
         }
         return out
@@ -1500,6 +1802,8 @@ nonisolated struct AnimalModel: Sendable {
     var animal: Animal
     var design: HeadDesign
     var head: FurMesh
+    var strands: MeshData    // 1本ずつの立体の毛
+    var pawStrands: MeshData
     var mouth: MeshData
     var nose: MeshData
     var torso: MeshData
@@ -1509,14 +1813,26 @@ nonisolated struct AnimalModel: Sendable {
     var bulk: Float
     var gear: [Gear]
 
-    static let shellCount = 9
+    static let shellCount = 14
+    static let pawShells = 6
 
-    static func fur(_ src: MeshData, length: (V3, Int) -> Float, comb: (V3, V3) -> V3,
+    /// くぼみほど暗くなる陰(造形の距離関数から求める)
+    static func shade(_ clay: Clay, _ p: V3, _ n: V3, _ h: Float) -> Float {
+        let near = clamp01(clay.distance(p + n * h) / h), far = clamp01(clay.distance(p + n * (h * 2.6)) / (h * 2.6))
+        return 0.50 + 0.50 * smooth(0.1, 0.95, near * 0.55 + far * 0.45)
+    }
+
+    /// 根元から先へ寝ていく毛の位置
+    static func along(_ p: V3, _ n: V3, _ comb: V3, _ len: Float, _ lay: Float, _ t: Float) -> V3 {
+        p + n * (len * t * (1.12 - 0.55 * lay * t)) + comb * (len * pow(t, 1.5) * (0.55 + 0.75 * lay))
+    }
+
+    static func fur(_ src: MeshData, length: (V3, Int) -> Float, lay: (Int) -> Float, reach: Float, comb: (V3, V3) -> V3,
                     color: (V3, V3, Int) -> V3, tile: Float, clay: Clay, shells n: Int) -> FurMesh {
         // 主軸ごとにUVを割り当て(境目では頂点を複製)
         var m = MeshData()
         var map: [Int: UInt32] = [:]
-        var lens: [Float] = [], combs: [V3] = [], cols: [V3] = []
+        var lens: [Float] = [], lays: [Float] = [], combs: [V3] = [], cols: [V3] = []
         m.idx.reserveCapacity(src.idx.count)
         for t in stride(from: 0, to: src.idx.count, by: 3) {
             let ia = Int(src.idx[t]), ib = Int(src.idx[t + 1]), ic = Int(src.idx[t + 2])
@@ -1533,8 +1849,9 @@ nonisolated struct AnimalModel: Sendable {
                 m.idx.append(j)
                 let tag = clay.nearestTag(p)
                 lens.append(length(p, tag))
+                lays.append(lay(tag))
                 combs.append(comb(p, nr))
-                cols.append(Zoo.linear(color(p, nr, tag)))
+                cols.append(Zoo.linear(color(p, nr, tag)) * shade(clay, p, nr, reach))
             }
         }
         func painted(_ gain: Float) -> [Float] {
@@ -1556,25 +1873,89 @@ nonisolated struct AnimalModel: Sendable {
             sh.pos.reserveCapacity(m.pos.count)
             for i in 0..<m.count {
                 let nr = m.n(i)
-                let p = m.p(i) + nr * (lens[i] * t) + combs[i] * (lens[i] * t * t * 0.85)
+                let p = along(m.p(i), nr, combs[i], lens[i], lays[i], t)
                 sh.pos.append(p.x); sh.pos.append(p.y); sh.pos.append(p.z)
             }
             sh.nrm = m.nrm; sh.uv = m.uv
-            sh.col = painted(0.74 + 0.66 * t)
+            sh.col = painted(0.62 + 0.78 * t)
             sh.idx = furry
             shells.append(sh)
         }
-        m.col = painted(0.62)
+        m.col = painted(0.42)
         return FurMesh(base: m, shells: shells)
+    }
+
+    /// 毛先まで立体の毛を植える。輪郭がほつれ、縞や傷の境目もくっきり出る
+    static func strands(_ src: MeshData, count: Int, seed: Int, width: Float, length: (V3, Int) -> Float, lay: (Int) -> Float,
+                        reach: Float, comb: (V3, V3) -> V3, color: (V3, V3, Int) -> V3, clay: Clay) -> MeshData {
+        var m = MeshData()
+        var dice = Dice(seed)
+        var sum: [Float] = []
+        var total: Float = 0
+        for t in stride(from: 0, to: src.idx.count, by: 3) {
+            let a = src.p(Int(src.idx[t])), b = src.p(Int(src.idx[t + 1])), c = src.p(Int(src.idx[t + 2]))
+            total += vlen(vcross(b - a, c - a))
+            sum.append(total)
+        }
+        guard total > 0 else { return m }
+        m.pos.reserveCapacity(count * 21); m.nrm.reserveCapacity(count * 21); m.idx.reserveCapacity(count * 30)
+        var walk: Float = 0
+        var tri = 0
+        for k in 0..<count {
+            // 面積に比例して均等に
+            walk = total * (Float(k) + dice.next()) / Float(count)
+            while tri < sum.count - 1 && sum[tri] < walk { tri += 1 }
+            var u = dice.next(), v = dice.next()
+            if u + v > 1 { u = 1 - u; v = 1 - v }
+            let ia = Int(src.idx[tri * 3]), ib = Int(src.idx[tri * 3 + 1]), ic = Int(src.idx[tri * 3 + 2])
+            let p = src.p(ia) * (1 - u - v) + src.p(ib) * u + src.p(ic) * v
+            let n = vnorm(src.n(ia) * (1 - u - v) + src.n(ib) * u + src.n(ic) * v)
+            let tag = clay.nearestTag(p)
+            let len = length(p, tag) * dice.range(0.75, 1.32)
+            if len < width * 2.2 { continue }
+            let jitter = V3(dice.range(-1, 1), dice.range(-1, 1), dice.range(-1, 1)) * 0.26
+            let flow = comb(p, n) + (jitter - n * vdot(jitter, n))
+            let ly = lay(tag) * dice.range(0.7, 1.1)
+            let col = Zoo.linear(color(p, n, tag)) * (shade(clay, p, n, reach) * dice.range(0.66, 1.34))
+            let twist = dice.range(0, .pi)
+            let w = min(width, len * 0.16) * dice.range(0.7, 1.25)
+            let first = UInt32(m.count)
+            let start = p - n * (width * 1.5)
+            for s in 0...3 {
+                let t = Float(s) / 3
+                let q = along(start, n, flow, len, ly, t)
+                let dir = vnorm(along(start, n, flow, len, ly, t + 0.05) - q)
+                let sd = vnorm(vcross(dir, abs(vdot(dir, n)) > 0.95 ? V3(1, 0, 0) : n)), up = vcross(sd, dir)
+                let across = (sd * cos(twist) + up * sin(twist)) * (w * (1 - t * t * 0.85) * 0.5)
+                let nn = vnorm(n + dir * 0.25 + jitter * 0.5)
+                let c = col * (0.55 + 0.90 * t)
+                for side in s == 3 ? [Float(0)] : [Float(-1), 1] {
+                    m.add(q + across * side, nn, 0.5, 0.5)
+                    m.col += [min(1, c.x), min(1, c.y), min(1, c.z), 1]
+                }
+            }
+            // 裏からも同じ明るさで見えるよう両面分の面を張る
+            for j in 0..<UInt32(2) {
+                let a = first + j * 2
+                m.idx += [a, a + 1, a + 2, a + 1, a + 3, a + 2, a, a + 2, a + 1, a + 1, a + 2, a + 3]
+            }
+            let a = first + 4
+            m.idx += [a, a + 1, a + 2, a, a + 2, a + 1]
+        }
+        return m
     }
 
     static func make(_ a: Animal, detail: Float = 1) -> AnimalModel {
         let d = Zoo.head(a)
         let clay = Clay(d.blobs)
-        let raw = clay.mesh(min: d.lo, max: d.hi, cell: 0.062 / detail)
-        let head = fur(raw, length: { p, t in d.fur * Zoo.furMask(a, p, t, d) },
-                       comb: { p, n in Zoo.comb(a, p, n) },
-                       color: { p, n, t in Zoo.coat(a, p, n, t, d) }, tile: 0.95, clay: clay, shells: shellCount)
+        let raw = clay.mesh(min: d.lo, max: d.hi, cell: 0.050 / detail)
+        let length = { (p: V3, t: Int) -> Float in d.fur * Zoo.furMask(a, p, t, d) * Zoo.tuft(p) }
+        let lay = { (t: Int) -> Float in t == 3 ? 0.55 : (t == 1 ? 0.35 : d.lay) }
+        let comb = { (p: V3, n: V3) -> V3 in Zoo.comb(a, p, n) }
+        let coat = { (p: V3, n: V3, t: Int) -> V3 in Zoo.coat(a, p, n, t, d) }
+        let head = fur(raw, length: length, lay: lay, reach: 0.13, comb: comb, color: coat, tile: 0.95, clay: clay, shells: shellCount)
+        let hairs = strands(raw, count: a == .lion ? 12500 : 9000, seed: a.rawValue + 5, width: 0.0105,
+                            length: length, lay: lay, reach: 0.13, comb: comb, color: coat, clay: clay)
 
         // 口の線
         var mouth = MeshData()
@@ -1587,7 +1968,7 @@ nonisolated struct AnimalModel: Sendable {
                     line.append(V3(sp.x * side, sp.y, sp.z))
                 }
             }
-            mouth.append(Shape.tube(line, radius: { 0.020 * (1 - $0 * 0.75) }, sides: 6))
+            mouth.append(Shape.tube(line, radius: { 0.013 * (1 - $0 * 0.75) }, sides: 6))
         }
 
         // 鼻
@@ -1598,8 +1979,13 @@ nonisolated struct AnimalModel: Sendable {
             .ball(v3(0.62, -0.12, 0.0), v3(0.42, 0.42, 0.55), k: 0.3, mirror: true),
             .ball(v3(0.48, -0.16, 0.62), v3(0.17, 0.12, 0.3), k: 0.12, rot: v3(0, 0, 25), mirror: true, cut: true)
         ])
-        var nose = noseClay.mesh(min: v3(-1.25, -1.25, -0.9), max: v3(1.25, 0.9, 0.95), cell: 0.13)
+        var nose = noseClay.mesh(min: v3(-1.25, -1.25, -0.9), max: v3(1.25, 0.9, 0.95), cell: 0.075)
         for i in 0..<nose.count {
+            // 鼻の穴と溝を暗く、上面はうっすら明るく
+            let k = shade(noseClay, nose.p(i), nose.n(i), 0.22) * (0.9 + 0.2 * Noise.value(nose.p(i).x * 6 + 9, nose.p(i).y * 6 + 9, seed: 2))
+            let c = Zoo.linear(d.noseColor) * (k * k)
+            nose.col += [min(1, c.x), min(1, c.y), min(1, c.z), 1]
+            nose.uv[i * 2] = nose.pos[i * 3] * 0.5; nose.uv[i * 2 + 1] = nose.pos[i * 3 + 1] * 0.5
             nose.pos[i * 3] = nose.pos[i * 3] * ns.x + d.nose.x
             nose.pos[i * 3 + 1] = nose.pos[i * 3 + 1] * ns.y + d.nose.y
             nose.pos[i * 3 + 2] = nose.pos[i * 3 + 2] * ns.z + d.nose.z
@@ -1633,7 +2019,24 @@ nonisolated struct AnimalModel: Sendable {
             .ball(v3(0.262 * b, 0.05, -0.02), v3(0.05, 0.016, 0.03), k: 0.04, rot: v3(0, 30, 40)),
             .ball(mixv(elbow, wrist, 0.45) + v3(0, 0.02, 0), v3(0.042, 0.03, 0.016), k: 0.03)
         ])
-        let sleeve = arm.mesh(min: v3(0.04, -0.09, -0.22), max: v3(0.42, 0.22, 0.26), cell: 0.0155)
+        var sleeve = arm.mesh(min: v3(0.04, -0.09, -0.22), max: v3(0.42, 0.22, 0.26), cell: 0.0095)
+        // 布のしわ: ひじの内側と袖口に寄る
+        let fore = vnorm(wrist - elbow), upper = vnorm(elbow - shoulder)
+        let across = vnorm(vcross(fore, V3(0, 1, 0))), around = (across, vcross(across, fore))
+        for i in 0..<sleeve.count {
+            let p = sleeve.p(i), n = sleeve.n(i)
+            let q = vdot(p - elbow, fore), r = vdot(p - elbow, upper)
+            let wob = Noise.value(p.x * 24 + 30, p.y * 24 + p.z * 17 + 30, seed: 41) * 2.6 + Noise.value(p.x * 60 + 30, p.y * 60 + p.z * 40 + 30, seed: 42) * 0.8
+            func ridge(_ x: Float) -> Float { let s = sin(x) * 0.5 + 0.5; return s * s * s }
+            let bend = exp(-pow(vlen(p - elbow) / 0.085, 2)), cuff = exp(-pow((q - 0.15) / 0.05, 2)), sh = exp(-pow(vlen(p - shoulder) / 0.10, 2))
+            let h = ridge(q * 150 + wob * 2.2) * (bend * 0.0065 + cuff * 0.0042) + ridge(r * 95 + wob * 2.4) * (sh * 0.0045 + 0.0016) - 0.0022 * bend
+            let d = p + n * h
+            sleeve.pos[i * 3] = d.x; sleeve.pos[i * 3 + 1] = d.y; sleeve.pos[i * 3 + 2] = d.z
+            // 腕に巻きつく向きの布目(継ぎ目は腕の下側)
+            let o = p - elbow - fore * q
+            sleeve.uv[i * 2] = atan2(vdot(o, around.0), vdot(o, around.1)) / .pi * 7; sleeve.uv[i * 2 + 1] = q * 44
+        }
+        sleeve.smoothNormals()
 
         let pawClay = Clay([
             .bone(wrist - v3(-0.012, 0, 0.03), wrist + v3(-0.012, -0.006, 0.05), 0.034, 0.041, k: 0.03),
@@ -1645,15 +2048,20 @@ nonisolated struct AnimalModel: Sendable {
         ])
         let pawRaw = pawClay.mesh(min: v3(0.03, -0.04, 0.10), max: v3(0.23, 0.11, 0.36), cell: 0.0088)
         let pc = d.pawColor
-        let paw = fur(pawRaw, length: { _, _ in 0.011 }, comb: { _, n in let k = V3(0, -0.2, 1); return k - n * vdot(k, n) },
-                      color: { p, _, _ in pc * (0.9 + 0.25 * Noise.value(p.x * 60, p.z * 60 + p.y * 40, seed: 5)) },
-                      tile: 0.13, clay: pawClay, shells: 5)
+        let pawComb = { (_: V3, n: V3) -> V3 in let k = V3(0, -0.2, 1); return k - n * vdot(k, n) }
+        let pawCoat = { (p: V3, _: V3, _: Int) -> V3 in pc * (0.9 + 0.25 * Noise.value(p.x * 60, p.z * 60 + p.y * 40, seed: 5)) }
+        // 爪の生えぎわへ向かって短く
+        let pawLen = { (p: V3, _: Int) -> Float in 0.0085 * smooth(0.135, 0.070, p.z - wrist.z) + 0.0022 }
+        let paw = fur(pawRaw, length: pawLen, lay: { _ in 1 }, reach: 0.010, comb: pawComb, color: pawCoat,
+                      tile: 0.13, clay: pawClay, shells: pawShells)
+        let pawHairs = strands(pawRaw, count: 2600, seed: 31, width: 0.0009, length: pawLen, lay: { _ in 1 }, reach: 0.010,
+                               comb: pawComb, color: pawCoat, clay: pawClay)
         var claws = MeshData()
         for (r, t) in [(v3(0.013, -0.024, 0.138), v3(0.013, -0.031, 0.155)), (v3(-0.018, -0.023, 0.148), v3(-0.020, -0.031, 0.166)),
                        (v3(-0.048, -0.023, 0.141), v3(-0.052, -0.031, 0.158)), (v3(-0.076, -0.024, 0.103), v3(-0.085, -0.031, 0.114))] {
             claws.append(Shape.tube([wrist + r, wrist + mixv(r, t, 0.5) + v3(0, 0.002, 0), wrist + t], radius: { 0.0055 * (1.02 - $0) }, sides: 6))
         }
-        return AnimalModel(animal: a, design: d, head: head, mouth: mouth, nose: nose, torso: torso,
+        return AnimalModel(animal: a, design: d, head: head, strands: hairs, pawStrands: pawHairs, mouth: mouth, nose: nose, torso: torso,
                            sleeve: sleeve, paw: paw, claws: claws, bulk: b,
                            gear: Jeweler.make(a, d, head: clay, body: body, bulk: b))
     }
@@ -1719,39 +2127,56 @@ nonisolated struct PixelKit: Sendable {
     var clothBump: PixelMap
 
     static func make() -> PixelKit {
-        // 毛並み: ランダムな位置に「毛の束」を植え、層ごとに細くする
-        let n = 256
-        var height = [Float](repeating: 0, count: n * n)
-        var tone = [Float](repeating: 0.5, count: n * n)
+        // 毛並み: 1本ずつ植え、先へ行くほど細くなりながら近くの毛と束になる
+        let n = 512
+        struct Hair { var x, y, cx, cy, tall, r, tone: Float }
+        var hairs: [Hair] = []
         var dice = Dice(77)
-        for _ in 0..<5200 {
+        for _ in 0..<1500 {
             let cx = dice.range(0, Float(n)), cy = dice.range(0, Float(n))
-            let r = dice.range(1.5, 2.9), tall = dice.range(0.45, 1), t = dice.range(0.72, 1.14)
-            let R = Int(r) + 1
-            for y in -R...R {
-                for x in -R...R {
-                    let px = Int(cx) + x, py = Int(cy) + y
-                    let dx = Float(px) - cx, dy = Float(py) - cy
-                    let q = 1 - (dx * dx + dy * dy).squareRoot() / r
-                    if q <= 0 { continue }
-                    let i = ((py + n) % n) * n + (px + n) % n
-                    let hh = tall * min(1, q * 1.5)
-                    if hh > height[i] { height[i] = hh; tone[i] = t }
-                }
+            let tall = dice.range(0.62, 1), tone = dice.range(0.74, 1.10), spread = dice.range(7, 15)
+            for _ in 0..<Int(dice.range(9, 16)) {
+                let q = dice.range(0, 2 * .pi), d = spread * dice.next().squareRoot()
+                hairs.append(Hair(x: cx + cos(q) * d, y: cy + sin(q) * d, cx: cx, cy: cy,
+                                  tall: tall * dice.range(0.72, 1.05), r: dice.range(0.95, 1.6), tone: tone * dice.range(0.84, 1.18)))
             }
         }
+        // 束に入らない短い下毛
+        for _ in 0..<9000 {
+            let x = dice.range(0, Float(n)), y = dice.range(0, Float(n))
+            hairs.append(Hair(x: x, y: y, cx: x, cy: y, tall: dice.range(0.25, 0.7), r: dice.range(0.9, 1.4), tone: dice.range(0.55, 0.95)))
+        }
         func shell(_ t: Float) -> PixelMap {
-            PixelMap(n, n) { x, y in
-                let i = y * n + x
-                let a = smooth(t * 0.86 - 0.06, t * 0.86 + 0.16, height[i]) * (1 - t * 0.35)
-                let s = tone[i]
-                return (s, s, s, a)
+            var alpha = [Float](repeating: 0, count: n * n)
+            var tone = [Float](repeating: 0.8, count: n * n)
+            for h in hairs where h.tall > t {
+                let u = t / h.tall, pull = 0.62 * u * u
+                let x = mixf(h.x, h.cx, pull), y = mixf(h.y, h.cy, pull)
+                let r = h.r * (1.75 - 1.35 * u)
+                let R = Int(r + 1.5)
+                for j in -R...R {
+                    for i in -R...R {
+                        let px = Int(x.rounded(.down)) + i, py = Int(y.rounded(.down)) + j
+                        let dx = Float(px) + 0.5 - x, dy = Float(py) + 0.5 - y
+                        let c = clamp01(r + 0.5 - (dx * dx + dy * dy).squareRoot())
+                        if c <= 0 { continue }
+                        let k = ((py % n + n) % n) * n + (px % n + n) % n
+                        if c > alpha[k] { alpha[k] = c; tone[k] = h.tone }
+                    }
+                }
+            }
+            return PixelMap(n, n) { x, y in
+                let i = y * n + x, s = min(1, tone[i])
+                return (s, s, s, alpha[i])
             }
         }
         let count = AnimalModel.shellCount
-        let shells = (1...count).map { shell(Float($0) / Float(count)) }
-        let base = PixelMap(n, n) { x, y in let i = y * n + x; let s = 0.55 + height[i] * 0.45; return (s, s, s, 1) }
-        let paws = (1...5).map { shell(Float($0) / 5) }
+        let shells = (1...count).map { shell(Float($0) / Float(count + 1)) }
+        let base = PixelMap(n, n) { x, y in
+            let s = 0.62 + 0.30 * Noise.value(Float(x) / 3, Float(y) / 3, period: 171, seed: 6) * Noise.value(Float(x) / 9, Float(y) / 9, period: 57, seed: 7) * 1.6
+            return (min(1, s), min(1, s), min(1, s), 1)
+        }
+        let paws = (1...AnimalModel.pawShells).map { shell(Float($0) / Float(AnimalModel.pawShells + 1)) }
         let felt = PixelMap.bump(128, 128, strength: 2.2) { x, y in
             Noise.hash(x, y, 3) * 0.6 + Noise.value(Float(x) / 3, Float(y) / 8, period: 1000, seed: 4) * 0.5
         }
@@ -1771,8 +2196,9 @@ nonisolated struct PixelKit: Sendable {
             return smooth(0, 0.35, d2 - d1)
         }
         let cloth = PixelMap.bump(64, 64, strength: 1.5) { x, y in
-            let a = sin(Float(x) / 64 * 2 * .pi * 8) * 0.5 + 0.5, b = sin(Float(y) / 64 * 2 * .pi * 8) * 0.5 + 0.5
-            return ((x / 4 + y / 4) % 2 == 0 ? a : b) * 0.8
+            // 斜めに綾の走るウール地
+            let twill = sin((Float(x) + Float(y)) / 64 * 2 * .pi * 6) * 0.5 + 0.5
+            return twill * 0.55 + Noise.hash(x, y, 9) * 0.45
         }
         return PixelKit(furShells: shells, furBase: base, pawShells: paws, feltBump: felt, leatherBump: leather, clothBump: cloth)
     }
@@ -2071,27 +2497,50 @@ enum Look {
 
     // MARK: 目
 
+    /// 虹彩(角膜の映り込みは別の層が受け持つので、ここでは光を描かない)
     static func eye(_ d: HeadDesign, key: String) -> UIImage {
         image("eye" + key) {
-            Canvas.image(256, 256) { g in
-                func u(_ v: V3, _ k: Float) -> UIColor {
-                    UIColor(red: CGFloat(clamp01(v.x * k)), green: CGFloat(clamp01(v.y * k)), blue: CGFloat(clamp01(v.z * k)), alpha: 1)
+            Canvas.image(512, 512) { g in
+                func u(_ v: V3, _ k: Float, _ a: CGFloat = 1) -> UIColor {
+                    UIColor(red: CGFloat(clamp01(v.x * k)), green: CGFloat(clamp01(v.y * k)), blue: CGFloat(clamp01(v.z * k)), alpha: a)
                 }
-                g.fill(UIColor(hex: 0x1A1210))
-                g.glow(128, 128, 126, [(0, UIColor(hex: 0xC9BDB0)), (0.93, UIColor(hex: 0x9A8A7C)), (1, UIColor(hex: 0x1A1210))])
-                g.disc(128, 128, 114, UIColor(hex: 0x0D0907))
-                g.glow(128, 134, 109, [(0, u(d.iris, 1.5)), (0.45, u(d.iris, 1.15)), (0.8, u(d.iris, 0.7)), (1, u(d.iris, 0.22))])
-                for k in 0..<56 {
-                    let a = CGFloat(k) / 56 * 2 * .pi
-                    g.stroke([(128 + cos(a) * 34, 128 + sin(a) * 40), (128 + cos(a) * 100, 128 + sin(a) * 100)], 1.4,
-                             k % 2 == 0 ? UIColor(white: 1, alpha: 0.13) : UIColor(white: 0, alpha: 0.18))
+                var q = Dice(Int(d.eyeR * 1000) + Int(d.iris.x * 900))
+                let c: CGFloat = 256, R = CGFloat(Shape.irisEdge) * 256
+                // 白目は動物らしく暗め。縁に細い血管
+                g.fill(UIColor(hex: 0x1C110D))
+                g.glow(c, c, 250, [(0, UIColor(hex: 0xA8968A)), (0.90, UIColor(hex: 0x8C7468)), (1, UIColor(hex: 0x2A1712))])
+                for _ in 0..<46 {
+                    let t = CGFloat(q.range(0, 2 * .pi)), w = CGFloat(q.range(-0.10, 0.10))
+                    g.stroke([(c + cos(t) * 252, c + sin(t) * 252), (c + cos(t + w) * 236, c + sin(t + w) * 236), (c + cos(t - w) * 218, c + sin(t - w) * 218)],
+                             1.2, UIColor(hex: 0x6E1F18, alpha: 0.45))
                 }
-                let p = CGFloat(d.pupil) * 108
-                if d.slitPupil {
-                    g.shape(UIBezierPath(ovalIn: CGRect(x: 128 - p * 0.55, y: 128 - p * 1.7, width: p * 1.1, height: p * 3.4)), .black)
-                } else { g.disc(128, 128, p, .black) }
-                g.disc(104, 98, 15, UIColor(white: 1, alpha: 0.92))
-                g.disc(152, 160, 7, UIColor(white: 1, alpha: 0.35))
+                // 角膜の縁のにじみ
+                g.disc(c, c, R + 7, UIColor(hex: 0x0A0605, alpha: 0.55))
+                g.disc(c, c, R + 2, UIColor(hex: 0x080504))
+                g.glow(c, c, R, [(0, u(d.iris, 0.62)), (0.44, u(d.iris, 0.98)), (0.66, u(d.iris, 0.74)), (0.84, u(d.iris, 0.34)), (1, u(d.iris, 0.05))])
+                // 放射状の繊維(二層)
+                let warm = V3(min(1, d.iris.x * 1.25 + 0.10), d.iris.y * 1.15 + 0.06, d.iris.z + 0.03)
+                for k in 0..<420 {
+                    let t = CGFloat(k) / 420 * 2 * .pi + CGFloat(q.range(-0.012, 0.012))
+                    let r0 = R * CGFloat(q.range(0.22, 0.48)), r1 = R * CGFloat(q.range(0.66, 0.95)), w = CGFloat(q.range(-0.05, 0.05))
+                    let bright = q.next() > 0.45
+                    g.stroke([(c + cos(t) * r0, c + sin(t) * r0), (c + cos(t + w) * (r0 + r1) / 2, c + sin(t + w) * (r0 + r1) / 2), (c + cos(t) * r1, c + sin(t) * r1)],
+                             CGFloat(q.range(1.0, 3.0)), bright ? u(warm, 1.5, CGFloat(q.range(0.14, 0.50))) : UIColor(white: 0, alpha: CGFloat(q.range(0.14, 0.46))))
+                }
+                // 瞳孔まわりの波打つ輪
+                for k in 0..<90 {
+                    let t = CGFloat(k) / 90 * 2 * .pi, r = R * (0.46 + 0.035 * sin(t * 9) + CGFloat(q.range(-0.015, 0.015)))
+                    g.disc(c + cos(t) * r, c + sin(t) * r, CGFloat(q.range(1.5, 4.5)), u(warm, 1.35, 0.20))
+                }
+                let p = CGFloat(d.pupil) * R
+                for (k, al) in [(1.10, 0.35), (1.05, 0.55), (1.0, 1)] as [(CGFloat, CGFloat)] {
+                    let r = p * k
+                    if d.slitPupil { g.shape(UIBezierPath(ovalIn: CGRect(x: c - r * 0.42, y: c - r * 1.75, width: r * 0.84, height: r * 3.5)), UIColor(white: 0, alpha: al)) } else {
+                        g.disc(c, c, r, UIColor(white: 0, alpha: al))
+                    }
+                }
+                // 上まぶたが落とす影
+                g.vertical(0, 0, 512, 300, [(0, UIColor(white: 0, alpha: 0.85)), (0.45, UIColor(white: 0, alpha: 0.42)), (1, UIColor(white: 0, alpha: 0))])
             }
         }
     }
@@ -2272,6 +2721,7 @@ final class Vault {
         var head: SCNGeometry, headShells: [SCNGeometry]
         var mouth: SCNGeometry, nose: SCNGeometry, torso: SCNGeometry, sleeve: SCNGeometry
         var paw: SCNGeometry, pawShells: [SCNGeometry], claws: SCNGeometry
+        var strands: SCNGeometry, pawStrands: SCNGeometry
         var neckFur: [SCNMaterial], neckColor: V3
         var gear: [(Gear.Place, SCNGeometry)]
         var model: AnimalModel
@@ -2319,19 +2769,20 @@ final class Vault {
         let cloth = Look.pixels("cloth") { kit.clothBump }
         let o = Look.outfit(a)
         let skin = Look.pbr(UIColor(hex: 0x120A08), 0.45)
-        let nc = m.design.noseColor
-        let noseMat = Look.pbr(UIColor(red: CGFloat(nc.x), green: CGFloat(nc.y), blue: CGFloat(nc.z), alpha: 1), 0.26,
-                               normal: Look.pixels("leather") { kit.leatherBump }, bump: 0.35, normalTile: (3, 3))
+        let noseMat = Look.pbr(UIColor.white, 0.24, normal: Look.pixels("leather") { kit.leatherBump }, bump: 0.75, normalTile: (3, 3))
+        let hairMat = Look.pbr(UIColor.white, 0.62)
         let p = Parts(
             head: Look.geometry(m.head.base, furMat(base, shell: false)),
             headShells: zip(m.head.shells, shellImgs).map { Look.geometry($0.0, furMat($0.1, shell: true)) },
             mouth: Look.geometry(m.mouth, skin),
             nose: Look.geometry(m.nose, noseMat),
-            torso: Look.geometry(m.torso, Look.pbr(Look.torso(a), 0.72, normal: cloth, bump: 0.5, normalTile: (60, 30))),
-            sleeve: Look.geometry(m.sleeve, Look.pbr(UIColor(hex: o.jacket), 0.72, normal: cloth, bump: 0.4)),
+            torso: Look.geometry(m.torso, Look.pbr(Look.torso(a), 0.80, normal: cloth, bump: 0.35, normalTile: (72, 36))),
+            sleeve: Look.geometry(m.sleeve, Look.pbr(UIColor(hex: o.jacket), 0.80, normal: cloth, bump: 0.35)),
             paw: Look.geometry(m.paw.base, furMat(base, shell: false)),
             pawShells: zip(m.paw.shells, pawImgs).map { Look.geometry($0.0, furMat($0.1, shell: true)) },
             claws: Look.geometry(m.claws, Look.pbr(UIColor(hex: 0x1C1614), 0.3)),
+            strands: Look.geometry(m.strands, hairMat),
+            pawStrands: Look.geometry(m.pawStrands, hairMat),
             neckFur: [furMat(base, shell: false)] + pawImgs.map { furMat($0, shell: true) },
             neckColor: Zoo.linear(Zoo.coat(a, V3(0.3, -0.05, -0.9), V3(0, 0, -1), a == .lion ? 3 : 0, m.design)),
             gear: Vault.polish(m.gear),
@@ -2361,6 +2812,12 @@ final class CharacterRig {
     static let neckBase = V3(0, 0.245, -0.075)
 
     static let headSize: Float = 0.146
+
+    /// 「軽め」では立体の毛を消し、毛の層を1枚おきにする
+    static var rich = true
+    static func thin(_ root: SCNNode) {
+        root.enumerateHierarchy { n, _ in if n.name == "fluff" { n.isHidden = !rich } }
+    }
 
     init?(_ a: Animal, order: Int) {
         guard let p = Vault.shared.get(a) else { return nil }
@@ -2415,18 +2872,28 @@ final class CharacterRig {
         for (i, g) in p.headShells.enumerated() {
             let n = SCNNode(geometry: g)
             n.castsShadow = false
-            n.renderingOrder = order * 20 + 10 + i
+            n.name = i % 2 == 1 ? "fluff" : nil
+            n.renderingOrder = order * 40 + 10 + i
             head.addChildNode(n)
         }
+        let hair = SCNNode(geometry: p.strands)
+        hair.name = "fluff"
+        hair.castsShadow = false
+        head.addChildNode(hair)
         head.addChildNode(SCNNode(geometry: p.mouth))
         head.addChildNode(SCNNode(geometry: p.nose))
         wear(.head, on: head)
 
-        let clay = Clay(d.blobs)
-        let surf = clay.snap(d.eye), sn = clay.normal(surf, 0.05)
-        let ec = surf - sn * (d.eyeR * 0.42)
-        let eyeGeo = Look.geometry(Shape.eyeball(), Look.pbr(Look.eye(d, key: "\(a.rawValue)"), 0.06))
-        let lidMat = Look.pbr(UIColor(red: CGFloat(d.lidColor.x), green: CGFloat(d.lidColor.y), blue: CGFloat(d.lidColor.z), alpha: 1), 0.75)
+        let ec = d.eyeCenter
+        let eyeGeo = Look.geometry(Shape.iris(), Look.pbr(Look.eye(d, key: "\(a.rawValue)"), 0.55))
+        // 角膜: 拡散色を持たず、映り込みだけを足す
+        let wet = Look.pbr(UIColor(white: 0.23, alpha: 1), 0.04, metal: 1)
+        wet.blendMode = .add
+        wet.writesToDepthBuffer = false
+        let corneaGeo = Look.geometry(Shape.cornea(), wet)
+        let rimGeo = Look.geometry(Shape.lidRim(), Look.pbr(UIColor(hex: 0x140B0A), 0.18))
+        let lidMat = Look.pbr(UIColor(red: CGFloat(d.lidColor.x), green: CGFloat(d.lidColor.y), blue: CGFloat(d.lidColor.z), alpha: 1), 0.72,
+                              normal: Look.kit.map { k in Look.pixels("leather") { k.leatherBump } }, bump: 0.6, normalTile: (3, 1.5))
         lidMat.isDoubleSided = true
         let lidGeo = Look.geometry(Shape.dome(), lidMat)
         for side in [Float(1), Float(-1)] {
@@ -2435,24 +2902,36 @@ final class CharacterRig {
             socket.eulerAngles = SCNVector3(-0.05, side * d.eyeTurn * .pi / 180, 0)
             let ball = SCNNode(geometry: eyeGeo)
             ball.scale = SCNVector3(d.eyeR, d.eyeR, d.eyeR)
-            // 目が外を向きすぎないよう瞳は内寄せ
-            ball.eulerAngles = SCNVector3(0, -side * d.eyeTurn * 0.55 * .pi / 180, 0)
+            // 瞳がまぶたの開きの中央に来る向き
+            ball.eulerAngles = SCNVector3(0.02, side * d.eyeTurn * HeadDesign.gaze * .pi / 180, 0)
+            let cornea = SCNNode(geometry: corneaGeo)
+            cornea.castsShadow = false
+            cornea.renderingOrder = order * 40 + 38
+            ball.addChildNode(cornea)
             socket.addChildNode(ball)
+            // 目頭の涙丘
+            let duct = SCNNode(geometry: SCNSphere(radius: CGFloat(d.eyeR * 0.13)))
+            duct.geometry?.materials = [Look.pbr(UIColor(hex: 0x4A1D1B), 0.2)]
+            duct.position = SCNVector3(-side * d.eyeR * 0.93, -d.eyeR * 0.10, d.eyeR * 0.42)
+            socket.addChildNode(duct)
             eyes.append(ball)
             let up = SCNNode(geometry: lidGeo)
-            up.scale = SCNVector3(d.eyeR * 1.07, d.eyeR * 1.07, d.eyeR * 1.07)
+            up.scale = SCNVector3(d.eyeR * 1.035, d.eyeR * 1.035, d.eyeR * 1.035)
             up.eulerAngles = SCNVector3(d.lidUp, 0, side * d.lidRoll)
             socket.addChildNode(up)
+            up.addChildNode(SCNNode(geometry: rimGeo))
             wear(.lids, on: up)
             lids.append(up)
             let low = SCNNode(geometry: lidGeo)
             low.scale = up.scale
             low.eulerAngles = SCNVector3(Float.pi + d.lidLow, 0, 0)
+            low.addChildNode(SCNNode(geometry: rimGeo))
             socket.addChildNode(low)
             head.addChildNode(socket)
         }
         if a != .bear && a != .panda { addWhiskers(d) }
         startIdle()
+        CharacterRig.thin(root)
     }
 
     static func pawNode(_ p: Vault.Parts, order: Int) -> SCNNode {
@@ -2461,9 +2940,13 @@ final class CharacterRig {
         for (i, g) in p.pawShells.enumerated() {
             let s = SCNNode(geometry: g)
             s.castsShadow = false
-            s.renderingOrder = order * 20 + 5 + i
+            s.renderingOrder = order * 40 + 5 + i
             n.addChildNode(s)
         }
+        let hair = SCNNode(geometry: p.pawStrands)
+        hair.name = "fluff"
+        hair.castsShadow = false
+        n.addChildNode(hair)
         n.addChildNode(SCNNode(geometry: p.claws))
         return n
     }
@@ -2500,6 +2983,19 @@ final class CharacterRig {
         let n = SCNNode(geometry: Look.geometry(m, Look.pbr(UIColor(hex: animal == .panther ? 0x8D8A88 : 0xEDE8E0), 0.4)))
         n.castsShadow = false
         head.addChildNode(n)
+        // ひげの生えぎわの黒い点
+        var dots = MeshData()
+        for side in [Float(1), Float(-1)] {
+            for row in 0..<3 {
+                for k in 0..<4 {
+                    let q = clay.snap(V3(0.13 + Float(k) * 0.055, d.nose.y - 0.12 - Float(row) * 0.055 - Float(k) * 0.008, z + 0.12 - Float(k) * 0.05), lift: 0.012)
+                    dots.append(Shape.ball(V3(q.x * side, q.y, q.z), V3(0.010, 0.010, 0.010), seg: 4))
+                }
+            }
+        }
+        let spots = SCNNode(geometry: Look.geometry(dots, Look.pbr(UIColor(hex: animal == .rabbit ? 0x8A6A60 : 0x120C0A), 0.7)))
+        spots.castsShadow = false
+        head.addChildNode(spots)
     }
 
     // MARK: 演技
@@ -2593,7 +3089,7 @@ final class CharacterRig {
         let layers = p.neckFur.enumerated().map { i, _ -> SCNNode in
             let n = SCNNode()
             n.castsShadow = i == 0
-            n.renderingOrder = i == 0 ? 0 : order * 20 + 5 + i
+            n.renderingOrder = i == 0 ? 0 : order * 40 + 5 + i
             node.addChildNode(n)
             return n
         }
@@ -4735,6 +5231,8 @@ final class Stage: ObservableObject {
         camera.screenSpaceAmbientOcclusionRadius = 0.06
         camera.screenSpaceAmbientOcclusionBias = 0.01
         camera.motionBlurIntensity = 0
+        CharacterRig.rich = hi
+        CharacterRig.thin(scene.rootNode)
     }
 
     // MARK: 読み込み
