@@ -2758,8 +2758,10 @@ final class Vault {
         func furMat(_ img: UIImage, shell: Bool) -> SCNMaterial {
             let mat = Look.pbr(img, 0.88)
             if shell {
-                mat.blendMode = .alpha
-                mat.writesToDepthBuffer = false
+                // 半透明のまま重ねると、層の数だけ反射が足されて白く光ってしまう。
+                // 毛の無い所を抜き、残りは不透明として描く
+                mat.blendMode = .replace
+                mat.shaderModifiers = [.surface: CharacterRig.cutout]
             }
             return mat
         }
@@ -2809,6 +2811,12 @@ final class CharacterRig {
     private let order: Int
     private var stretching = false
     let headHeight: Float
+    static let cutout = """
+    #pragma body
+    float cover = _surface.diffuse.a;
+    if (cover < 0.4) { discard_fragment(); }
+    _surface.diffuse = float4(_surface.diffuse.rgb / cover, 1.0);
+    """
     static let neckBase = V3(0, 0.245, -0.075)
 
     static let headSize: Float = 0.146
@@ -3194,9 +3202,9 @@ nonisolated enum Venue: Int, Codable, CaseIterable, Sendable, Identifiable {
     case bar = 0, casino, beach
     var id: Int { rawValue }
     var title: String { ["古びたバー", "カジノVIPルーム", "リゾート地の海辺"][rawValue] }
-    var subtitle: String { ["煙と琥珀色の灯り、雨の夜", "摩天楼を見下ろす特別室", "夕陽が沈む、波打ち際の卓"][rawValue] }
+    var subtitle: String { ["灯りを落とした雨の夜、煙とネオン", "摩天楼を見下ろす特別室", "抜ける青空、白い砂浜と碧い海"][rawValue] }
     /// 自動露出は画面の平均を明るめに揃えるため、夜の会場ほど下げて雰囲気を保つ
-    var exposure: CGFloat { [-2.2, -2.0, -0.6][rawValue] }
+    var exposure: CGFloat { [-3.2, -2.1, -0.3][rawValue] }
     var icon: String { ["wineglass", "crown", "beach.umbrella"][rawValue] }
 }
 
@@ -3279,7 +3287,7 @@ nonisolated struct VenuePixels: Sendable {
         case .beach:
             m["sand"] = PixelMap.color(256, 256) { x, y in
                 let n = Noise.fbm(Float(x) / 20, Float(y) / 20, octaves: 4, period: 13, seed: 15)
-                return mixv(Zoo.rgb(0xB98B5C), Zoo.rgb(0xE2BE8C), n) * (0.86 + 0.2 * Noise.hash(x, y, 4))
+                return mixv(Zoo.rgb(0xD9C09A), Zoo.rgb(0xF6E6C8), n) * (0.86 + 0.2 * Noise.hash(x, y, 4))
             }
             m["sandN"] = PixelMap.bump(256, 256, strength: 5) { x, y in
                 let n = Noise.fbm(Float(x) / 16, Float(y) / 16, octaves: 3, period: 16, seed: 25)
@@ -3288,44 +3296,42 @@ nonisolated struct VenuePixels: Sendable {
             m["water"] = PixelMap.bump(256, 256, strength: 6) { x, y in
                 Noise.fbm(Float(x) / 32, Float(y) / 11, octaves: 4, period: 8, seed: 35)
             }
-            m["deck"] = wood(Zoo.rgb(0xA87B4E), Zoo.rgb(0x5E3E22), planks: 4, seed: 51)
-            m["sky"] = PixelMap.color(1024, 512) { x, y in
-                VenuePixels.sunset(Float(x) / 1024, 1 - Float(y) / 512 * 2, detail: true)
+            m["deck"] = wood(Zoo.rgb(0xC49A6C), Zoo.rgb(0x7E5A38), planks: 4, seed: 51)
+            m["sky"] = PixelMap.color(256, 512) { x, y in
+                // 地平線の近くほど細かく刻む(画面に入るのは低い空だけなので)
+                let t = 1 - Float(y) / 511 * 2
+                return VenuePixels.daySky(Float(x) / 256, t * abs(t))
+            }
+            // 入道雲の帯
+            m["cloud"] = PixelMap(1536, 288) { x, y in
+                let up = 1 - Float(y) / 287                          // 0 = 水平線
+                func dense(_ x: Float, _ y: Float) -> Float {
+                    let n = Noise.fbm(x / 74, y / 46, octaves: 6, period: 1000, seed: 64)
+                    let big = Noise.value(x / 210, 3.5, seed: 66)    // 雲の塊ごとの高さ
+                    return n + 0.50 * (big - 0.45) - 0.55 * max(0, (1 - y / 287) - 0.16 - big * 0.34)
+                }
+                let fx = Float(x), fy = Float(y)
+                let n = dense(fx, fy)
+                let a = smooth(0.50, 0.60, n) * smooth(0.035, 0.10, up) * smooth(1.0, 0.80, up)
+                if a <= 0 { return (1, 1, 1, 0) }
+                let light = clamp01(0.62 + (n - dense(fx + 9, fy - 13)) * 4.2)
+                let c = mixv(Zoo.rgb(0xA6C0DA), Zoo.rgb(0xFFFDF8), light)
+                return (c.x, c.y, c.z, a * (0.80 + 0.20 * light))
             }
             m["env"] = sky { u, h in
-                let w = u - VenuePixels.sunTurn / (2 * .pi)
-                return VenuePixels.sunset(w, h, detail: false) + Zoo.rgb(0xFFC070) * blob(w, h, 0.5, 0.06, 0.20)
+                VenuePixels.daySky(u, h) + Zoo.rgb(0xFFF6E0) * blob(u, h, 0.60, 0.72, 0.20)
             }
         }
         return VenuePixels(maps: m)
     }
 
-    /// 太陽は真正面の席に重ならないよう、右へ少しずらす(ラジアン)
-    static let sunTurn: Float = 0.215
-
-    /// 夕焼け空。u=0.5 が太陽の方向、h は -1(真下)〜1(真上)
-    static func sunset(_ u: Float, _ h: Float, detail: Bool) -> V3 {
+    /// 真昼の空。h は -1(真下)〜1(真上)
+    static func daySky(_ u: Float, _ h: Float) -> V3 {
         let k = clamp01(h)
-        var c = mixv(Zoo.rgb(0xFFB35A), Zoo.rgb(0xF0745A), smooth(0, 0.12, k))
-        c = mixv(c, Zoo.rgb(0x9A5488), smooth(0.10, 0.32, k))
-        c = mixv(c, Zoo.rgb(0x33386E), smooth(0.28, 0.62, k))
-        c = mixv(c, Zoo.rgb(0x141A40), smooth(0.6, 1, k))
-        let du = min(abs(u - 0.5), 1 - abs(u - 0.5)) * 2
-        c = mixv(c, mixv(Zoo.rgb(0x5A4A7E), Zoo.rgb(0x1D2350), smooth(0, 0.6, k)), smooth(0.25, 1.0, du) * 0.75)
-        let sun = (du * 3.14 * du * 3.14 + (h - 0.04) * (h - 0.04) * 2.4).squareRoot()
-        c += Zoo.rgb(0xFFB060) * (0.55 * smooth(0.55, 0, sun))
-        if detail {
-            // 雲
-            let n = Noise.fbm(u * 26, h * 34 + 40, octaves: 5, period: 26, seed: 61)
-            let cloud = smooth(0.50, 0.74, n) * smooth(0.02, 0.12, h) * smooth(0.75, 0.3, h)
-            let lit = mixv(Zoo.rgb(0x5B3A66), Zoo.rgb(0xFFA46C), clamp01(1 - k * 2.4) * (1 - du * 0.7))
-            c = mixv(c, lit, cloud * 0.8)
-            if h > 0.3 {
-                let s = Noise.hash(Int(u * 1024), Int(h * 256), 71)
-                if s > 0.9975 { c += v3(0.7, 0.7, 0.8) * smooth(0.3, 0.7, h) * (1 - cloud) }
-            }
-        }
-        if h < 0 { c = mixv(Zoo.rgb(0xB06A50), Zoo.rgb(0x2A2438), smooth(0, -0.5, h)) }
+        var c = mixv(Zoo.rgb(0xCDEBF6), Zoo.rgb(0x86C9EE), smooth(0, 0.07, k))
+        c = mixv(c, Zoo.rgb(0x3E97DC), smooth(0.05, 0.22, k))
+        c = mixv(c, Zoo.rgb(0x1C63B8), smooth(0.2, 0.8, k))
+        if h < 0 { c = mixv(Zoo.rgb(0x9CCFD6), Zoo.rgb(0xB8A88C), smooth(0, -0.4, h)) }
         return c
     }
 }
@@ -3473,7 +3479,7 @@ final class VenueSet {
         let glass = [0x3B1E08, 0x0F2E16, 0x6A3A0A, 0x8E5A18, 0x20343C, 0x5A0E12, 0xA88E4A][i % 7]
         let r = d.range(0.030, 0.043), h = d.range(0.17, 0.25)
         let prof: [(r: Float, y: Float)] = [(0, 0), (r, 0.002), (r, h * 0.62), (r * 0.86, h * 0.72), (r * 0.36, h * 0.84), (r * 0.32, h * 1.16), (r * 0.40, h * 1.17), (r * 0.40, h * 1.22), (0, h * 1.22)]
-        let m = Look.pbr(UIColor(hex: glass), 0.07, emission: UIColor(hex: glass), emit: 0.55)
+        let m = Look.pbr(UIColor(hex: glass), 0.07, emission: UIColor(hex: glass), emit: 0.30)
         let n = SCNNode(geometry: Look.geometry(Shape.lathe(prof, sides: 14), m))
         let label = SCNNode(geometry: SCNCylinder(radius: CGFloat(r * 1.02), height: CGFloat(h * 0.26)))
         label.geometry?.materials = [Look.pbr(UIColor(hex: [0xD9C9A2, 0x1A1512, 0xB99A4A, 0xE6E0D0][i % 4]), 0.8)]
@@ -3534,7 +3540,7 @@ final class VenueSet {
         for s in 0..<3 {
             let y = y0 + 1.22 + Float(s) * 0.44
             add(box(4.3, 0.035, 0.24, 0.006), dark, 0, y, -3.36)
-            add(box(4.2, 0.012, 0.02), Look.glow(UIColor(hex: 0xFFB55E), 1.5), 0, y + 0.024, -3.46)
+            add(box(4.2, 0.012, 0.02), Look.glow(UIColor(hex: 0xFFA550), 0.75), 0, y + 0.024, -3.46)
             var x: Float = -2.02
             while x < 2.02 {
                 if d.next() > 0.12 {
@@ -3571,9 +3577,9 @@ final class VenueSet {
                 g.text("BAR", 256, 128, f, UIColor(hex: 0xC8F2FF))
             }
         }
-        let sign = add(SCNPlane(width: 1.15, height: 0.575), Look.glow(neon, 1.5, add: true), -2.99, y0 + 1.66, -2.62, rot: (0, .pi / 2 - 0.45, 0))
+        let sign = add(SCNPlane(width: 1.15, height: 0.575), Look.glow(neon, 1.15, add: true), -2.99, y0 + 1.66, -2.62, rot: (0, .pi / 2 - 0.45, 0))
         flicker(sign, 0.75)
-        halo(0xFF3A6A, 2.8, 0.34, -2.95, y0 + 1.66, -2.62)
+        halo(0xFF3A6A, 2.4, 0.20, -2.95, y0 + 1.66, -2.62)
         for (i, z) in [Float(-1.35), 0.2].enumerated() {
             let p = picture(i, 0.62, 0.5)
             p.position = SCNVector3(-3.24, y0 + 1.75, z)
@@ -3597,7 +3603,7 @@ final class VenueSet {
             }
         }
         for z in [Float(-2.35), -0.95] {
-            add(SCNPlane(width: 1.15, height: 1.3), Look.glow(win, 0.9), 3.27, y0 + 1.85, z, rot: (0, -.pi / 2, 0))
+            add(SCNPlane(width: 1.15, height: 1.3), Look.glow(win, 0.55), 3.27, y0 + 1.85, z, rot: (0, -.pi / 2, 0))
             for k in [Float(-0.6), 0, 0.6] { add(box(0.06, 1.4, 0.05), dark, 3.25, y0 + 1.85, z + k) }
             for k in [Float(-0.68), 0, 0.68] { add(box(0.06, 0.05, 1.25), dark, 3.25, y0 + 1.85 + k, z) }
         }
@@ -3607,8 +3613,8 @@ final class VenueSet {
         for (x, y, z) in [(-1.95, 1.00, -2.1), (-0.72, 1.13, -2.3), (0.62, 1.08, -2.3), (1.80, 0.98, -2.1), (-2.5, 1.35, -0.9), (2.5, 1.4, -0.9)] as [(Float, Float, Float)] {
             add(SCNCylinder(radius: 0.004, height: CGFloat(2.4 - y)), Look.pbr(UIColor(hex: 0x0A0908), 0.8), x, y + (2.4 - y) / 2 + 0.05, z)
             add(SCNCylinder(radius: 0.017, height: 0.05), Look.pbr(UIColor(hex: 0x9A7432), 0.3, metal: 1), x, y + 0.055, z)
-            add(SCNSphere(radius: 0.036), Look.glow(UIColor(hex: 0xFFC575), 2.2), x, y, z)
-            halo(0xFFA040, 0.75, 0.5, x, y, z)
+            add(SCNSphere(radius: 0.036), Look.glow(UIColor(hex: 0xFFB45E), 1.5), x, y, z)
+            halo(0xFF9434, 0.62, 0.34, x, y, z)
         }
         // 卓上のランプ
         let shade: [(r: Float, y: Float)] = [(0.30, 0), (0.29, 0.05), (0.18, 0.16), (0.05, 0.22), (0.035, 0.30)]
@@ -3616,12 +3622,12 @@ final class VenueSet {
         sm.isDoubleSided = true
         add(Look.geometry(Shape.lathe(shade, sides: 32), sm), sm, 0, 1.42, 0)
 
-        keyLight(0xFFD6A6, 3.1, 0, 1.85, 0.12, inner: 45, outer: 105)
-        omni(0xFFCB98, 1.9, 0, 1.0, 1.35, reach: 6)
-        omni(0xFFA050, 1.7, -0.9, 1.15, -1.85, reach: 6)
-        omni(0xFFA050, 1.7, 0.9, 1.15, -1.85, reach: 6)
-        omni(0xFF3A6A, 2.0, -2.35, 0.9, -1.9, reach: 6)
-        omni(0x5AA8FF, 1.8, 2.3, 1.1, -1.4, reach: 6)
+        keyLight(0xFFCE98, 2.7, 0, 1.85, 0.05, inner: 30, outer: 88)
+        omni(0xFFC288, 0.95, 0, 0.95, 1.30, reach: 6)
+        omni(0xFF9640, 0.55, -0.9, 1.15, -1.85, reach: 6)
+        omni(0xFF9640, 0.55, 0.9, 1.15, -1.85, reach: 6)
+        omni(0xFF2F60, 1.0, -2.35, 0.9, -1.9, reach: 6)
+        omni(0x4A98FF, 0.85, 2.3, 1.1, -1.4, reach: 6)
         dust(0xBFA58A, rate: 5, size: 0.55, life: 12, box: (4.5, 1.2, 3), at: SCNVector3(0, 0.7, -1.4), alpha: 0.045, rise: 0.003, add: false)
         dust(0xFFDCA8, rate: 16, size: 0.006, life: 9, box: (2.2, 1.3, 2), at: SCNVector3(0, 0.7, 0), alpha: 0.6, rise: 0.001, add: true)
     }
@@ -3765,7 +3771,7 @@ final class VenueSet {
     private func palm(_ x: Float, _ z: Float, _ h: Float, lean: Float, seed: Int) {
         var d = Dice(seed)
         let y0 = VenueSet.floorY
-        let trunk = Look.pbr(UIColor(hex: 0x5A4330), 0.95)
+        let trunk = Look.pbr(UIColor(hex: 0x8C7355), 0.95)
         let pts = (0...16).map { i -> V3 in
             let t = Float(i) / 16
             return V3(x + lean * t * t, y0 - 0.1 + h * t, z + lean * 0.2 * t)
@@ -3777,10 +3783,10 @@ final class VenueSet {
                 for k in 0..<62 {
                     let u = CGFloat(k) / 62, x = 14 + u * 480, len = 58 * sin(.pi * min(1, u * 0.86 + 0.14)) + 5
                     for s in [CGFloat(-1), 1] {
-                        g.poly([(x - 4, 64), (x + 5, 64), (x + 34, 64 + s * len)], UIColor(hex: k % 2 == 0 ? 0x2E4E22 : 0x3E6229))
+                        g.poly([(x - 4, 64), (x + 5, 64), (x + 34, 64 + s * len)], UIColor(hex: k % 2 == 0 ? 0x3C7429 : 0x5C9A38))
                     }
                 }
-                g.stroke([(4, 64), (504, 64)], 5, UIColor(hex: 0x6B7A35))
+                g.stroke([(4, 64), (504, 64)], 5, UIColor(hex: 0xA3B455))
             }
         }
         let lm = Look.pbr(leafImg, 0.6)
@@ -3800,53 +3806,83 @@ final class VenueSet {
 
     private func buildBeach() {
         let y0 = VenueSet.floorY
-        // 夕日のある側(空・太陽・照り返し)をまとめて回す
-        let west = SCNNode()
-        west.eulerAngles = SCNVector3(0, -VenuePixels.sunTurn, 0)
-        root.addChildNode(west)
-        // 空のドーム(太陽は west の -z)
-        let dome = Shape.sheet(nx: 48, nz: 24) { u, v in
-            let a = (u - 0.5) * 2 * Float.pi, e = (0.5 - v) * Float.pi * 0.998
+        // 空のドーム
+        let dome = Shape.sheet(nx: 32, nz: 48) { u, v in
+            let a = (u - 0.5) * 2 * Float.pi, t = 1 - v * 2, e = asin(t * abs(t)) * 0.998
             return V3(sin(a) * cos(e), sin(e), -cos(a) * cos(e)) * 60
         }
-        var sky = dome
-        for i in 0..<sky.count { sky.uv[i * 2 + 1] = 0.5 - 0.5 * sky.pos[i * 3 + 1] / 60 }
         let sm = Look.glow(tex("sky"), 1, twoSided: true)
         sm.writesToDepthBuffer = false
-        let sn = add(Look.geometry(sky, sm), sm, 0, 0, 0, to: west)
-        sn.renderingOrder = -100
-        // 太陽
-        let sun = Look.glow(UIColor(hex: 0xFFE2A0), 1.5)
-        add(SCNPlane(width: 5.0, height: 5.0), sun, 0, 1.75, -57, to: west).geometry.map { ($0 as? SCNPlane)?.cornerRadius = 2.5 }
-        halo(0xFFA850, 26, 0.42, 0, 1.9, -56, to: west)
-        // 島影
-        for (x, w, h) in [(-22, 15, 2.6), (-31, 12, 3.6), (27, 18, 2.2)] as [(Float, Float, Float)] {
-            let m = Shape.sheet(nx: 24, nz: 1) { u, v in
-                V3((u - 0.5) * w, (1 - v) * h * sin(.pi * u) * (0.7 + 0.5 * Noise.value(u * 7, x, seed: 3)), 0)
+        add(Look.geometry(dome, sm), sm, 0, 0, 0).renderingOrder = -100
+        // 雲。ごくゆっくり流れる
+        let band = Shape.sheet(nx: 48, nz: 6) { u, v in
+            let a = (u - 0.5) * 2.9, e = (1 - v) * 0.255 - 0.006
+            return V3(sin(a) * cos(e), sin(e), -cos(a) * cos(e)) * 80
+        }
+        let cm = Look.glow(tex("cloud"), 1, twoSided: true)
+        cm.blendMode = .alpha
+        cm.writesToDepthBuffer = false
+        let clouds = add(Look.geometry(band, cm), cm, 0, 0, 0)
+        clouds.renderingOrder = -90
+        clouds.runAction(.repeatForever(.sequence([.rotateBy(x: 0, y: 0.05, z: 0, duration: 90), .rotateBy(x: 0, y: -0.05, z: 0, duration: 90)])))
+        // 島影。遠いほど青くかすむ
+        let hill = Look.image("hill") {
+            Canvas.image(64, 128) { g in
+                g.vertical(0, 0, 64, 128, [(0, UIColor(hex: 0x4E8F72)), (0.6, UIColor(hex: 0x74AE98)), (1, UIColor(hex: 0xA9D3D0))])
             }
-            let im = Look.glow(UIColor(hex: 0x4A3358), 1, twoSided: true)
+        }
+        for (x, w, h) in [(-22, 15, 2.6), (-31, 12, 3.6), (27, 18, 2.2)] as [(Float, Float, Float)] {
+            let m = Shape.sheet(nx: 40, nz: 1) { u, v in
+                V3((u - 0.5) * w, (1 - v) * h * sin(.pi * u) * (0.62 + 0.5 * Noise.value(u * 7, x, seed: 3) + 0.10 * Noise.value(u * 31, x, seed: 5)), 0)
+            }
+            let im = Look.glow(hill, 0.9, twoSided: true)
             add(Look.geometry(m, im), im, x, y0 - 0.1, -52)
         }
-        // 海
-        let water = Look.pbr(UIColor(hex: 0x123F52), 0.13, normal: tex("water"), bump: 0.55, normalTile: (34, 26))
-        add(SCNPlane(width: 120, height: 56), water, 0, y0 - 0.06, -31.4, rot: (-.pi / 2, 0, 0))
-        scroll(water.normal, 34, 26, dx: 0.4, dy: 1, 14)
-        // 太陽の照り返し
-        let glint = Look.image("glint") {
-            Canvas.image(256, 512, opaque: false) { g in
-                var q = Dice(33)
-                for _ in 0..<1150 {
-                    let y = CGFloat(q.next()) * 512
-                    let spread = 24 + (y / 512) * 84
-                    let x = 128 + CGFloat(q.range(-1, 1) * q.range(0.2, 1)) * spread
-                    let w = CGFloat(q.range(4, 20)) * (0.5 + y / 512)
-                    let edge = 1 - abs(x - 128) / 112
-                    g.shape(UIBezierPath(ovalIn: CGRect(x: x - w / 2, y: y, width: w, height: 1.4 + y / 256)), UIColor(hex: 0xFFD08A, alpha: max(0.05, 0.62 * edge * (1 - y / 700))))
+        // 海。沖の藍から波打ち際の碧へ
+        let sea = Look.image("sea") {
+            Canvas.image(512, 1024) { g in
+                g.vertical(0, 0, 512, 1024, [(0, UIColor(hex: 0x0F5C9E)), (0.55, UIColor(hex: 0x1277B4)), (0.78, UIColor(hex: 0x189CC0)), (0.90, UIColor(hex: 0x35C0C6)), (0.97, UIColor(hex: 0x7FE0D2)), (1, UIColor(hex: 0xC4F2E4))])
+                var q = Dice(17)
+                // 浅瀬に透ける岩場と砂地
+                for _ in 0..<46 {
+                    let y = CGFloat(q.range(640, 985)), r = CGFloat(q.range(10, 34)), dark = q.next() > 0.45
+                    g.glow(CGFloat(q.range(0, 512)), y, r, [(0, UIColor(hex: dark ? 0x0B5F86 : 0x9BEFE0, alpha: 0.34)), (1, UIColor(hex: dark ? 0x0B5F86 : 0x9BEFE0, alpha: 0))])
                 }
             }
         }
-        let gn = add(SCNPlane(width: 11, height: 50), Look.glow(glint, 0.85, add: true), 0, y0 - 0.05, -29.5, to: west, rot: (-.pi / 2, 0, 0))
-        gn.runAction(.repeatForever(.sequence([.fadeOpacity(to: 0.72, duration: 1.4), .fadeOpacity(to: 1, duration: 1.7)])))
+        let water = Look.pbr(sea, 0.16, normal: tex("water"), bump: 0.5, normalTile: (34, 26))
+        add(SCNPlane(width: 120, height: 56), water, 0, y0 - 0.06, -31.4, rot: (-.pi / 2, 0, 0))
+        scroll(water.normal, 34, 26, dx: 0.4, dy: 1, 14)
+        // 水面のきらめき
+        let glint = Look.image("glint") {
+            Canvas.image(512, 512, opaque: false) { g in
+                var q = Dice(33)
+                for _ in 0..<1500 {
+                    let y = CGFloat(q.next()) * 512, x = 256 + CGFloat(q.range(-1, 1) * q.range(0.3, 1)) * 240
+                    let w = CGFloat(q.range(2, 7)) * (0.5 + y / 512)
+                    g.shape(UIBezierPath(ovalIn: CGRect(x: x - w / 2, y: y, width: w, height: 0.9 + y / 420)), UIColor(hex: 0xFFFFFF, alpha: max(0.04, 0.75 * (1 - abs(x - 256) / 250))))
+                }
+            }
+        }
+        let gn = add(SCNPlane(width: 34, height: 50), Look.glow(glint, 0.8, add: true), 6, y0 - 0.05, -29.8, rot: (-.pi / 2, 0, 0))
+        gn.runAction(.repeatForever(.sequence([.fadeOpacity(to: 0.55, duration: 1.1), .fadeOpacity(to: 1, duration: 1.3)])))
+        // 沖のヨット
+        for (x, z, k, yaw) in [(6.6, -27, 1.0, 0.5), (-5.6, -41, 0.9, -0.4)] as [(Float, Float, Float, Float)] {
+            let b = SCNNode()
+            b.position = SCNVector3(x, y0 - 0.02, z)
+            b.scale = SCNVector3(k, k, k)
+            b.eulerAngles = SCNVector3(0, yaw, 0)
+            root.addChildNode(b)
+            let hull = Look.pbr(UIColor(hex: 0xF4F6F6), 0.4), cloth = Look.pbr(UIColor(hex: 0xFFFFFF), 0.9)
+            cloth.isDoubleSided = true
+            add(SCNSphere(radius: 1), hull, 0, 0.05, 0, to: b).scale = SCNVector3(0.95, 0.16, 0.26)
+            add(SCNCylinder(radius: 0.018, height: 2.3), hull, 0, 1.25, 0, to: b)
+            for (w, h) in [(0.78, 1.95), (-0.62, 1.60)] as [(Float, Float)] {
+                let sail = Shape.sheet(nx: 8, nz: 8) { u, v in V3((0.03 + u * v * abs(w)) * (w < 0 ? -1 : 1), 0.28 + (1 - v) * h, 0.12 * sin(.pi * u) * v) }
+                add(Look.geometry(sail, cloth), cloth, 0, 0, 0, to: b)
+            }
+            b.runAction(.repeatForever(.sequence([.moveBy(x: 0.9, y: 0.02, z: 0, duration: 22), .moveBy(x: -0.9, y: -0.02, z: 0, duration: 22)])))
+        }
         // 砂浜(手前へゆるく上る)
         let sand = Shape.sheet(nx: 40, nz: 28, uvScale: 1) { u, v in
             let x = (u - 0.5) * 26, z = -5.2 + v * 13
@@ -3864,7 +3900,7 @@ final class VenueSet {
                     let line = 88 + 16 * sin(x / 1024 * 6 * .pi) + 9 * sin(x / 1024 * 22 * .pi)
                     let back = CGFloat(q.next() * q.next())
                     let r = CGFloat(q.range(1.5, 6)) * (1 - back * 0.6)
-                    g.disc(x, line - back * 78, r, UIColor(hex: 0xFFEBDD, alpha: 0.50 * (1 - back)))
+                    g.disc(x, line - back * 78, r, UIColor(hex: 0xFFFFFF, alpha: 0.62 * (1 - back)))
                 }
             }
         }
@@ -3893,8 +3929,8 @@ final class VenueSet {
         palm(-8.2, -11.0, 3.3, lean: 0.9, seed: 8)
         palm(-9.6, -11.4, 3.9, lean: -0.5, seed: 21)
         palm(-11.0, -11.2, 3.2, lean: -1.0, seed: 34)
-        // 支柱とストリングライト
-        let post = Look.pbr(UIColor(hex: 0x4A3322), 0.85)
+        // 支柱と電球の飾り
+        let post = Look.pbr(UIColor(hex: 0x8A6A48), 0.85)
         let posts = [V3(-2.1, 1.28, -1.55), V3(2.1, 1.28, -1.55), V3(2.3, 1.34, 1.5), V3(-2.3, 1.34, 1.5)]
         for p in posts { add(SCNCylinder(radius: 0.032, height: CGFloat(p.y - y0)), post, p.x, (p.y + y0) / 2, p.z) }
         for (a, b) in [(posts[0], posts[1]), (posts[0], posts[3]), (posts[1], posts[2])] {
@@ -3905,21 +3941,12 @@ final class VenueSet {
             let wire = Look.pbr(UIColor(hex: 0x14100C), 0.8)
             add(Look.geometry(Shape.tube(pts, radius: { _ in 0.005 }, sides: 5), wire), wire, 0, 0, 0)
             for i in stride(from: 1, to: 22, by: 2) {
-                add(SCNSphere(radius: 0.027), Look.glow(UIColor(hex: 0xFFD08A), 2.1), pts[i].x, pts[i].y - 0.04, pts[i].z)
-                halo(0xFFA850, 0.32, 0.5, pts[i].x, pts[i].y - 0.04, pts[i].z)
+                // 昼なので灯っていないガラス球
+                add(SCNSphere(radius: 0.027), Look.pbr(UIColor(hex: 0xF6EBD2), 0.12), pts[i].x, pts[i].y - 0.04, pts[i].z)
             }
         }
-        // たいまつ
-        for (x, z) in [(-1.75, -2.3), (1.75, -2.3)] as [(Float, Float)] {
-            add(SCNCylinder(radius: 0.022, height: 1.25), post, x, y0 + 0.62, z)
-            add(SCNCone(topRadius: 0.065, bottomRadius: 0.03, height: 0.16), Look.pbr(UIColor(hex: 0x7A5A30), 0.9), x, y0 + 1.30, z)
-            let f = add(SCNSphere(radius: 0.045), Look.glow(UIColor(hex: 0xFFB040), 2.6), x, y0 + 1.44, z)
-            f.scale = SCNVector3(0.8, 1.9, 0.8)
-            flicker(f, 0.7)
-            halo(0xFF8A30, 0.95, 0.75, x, y0 + 1.46, z)
-        }
         // 奥のパラソルとデッキチェア
-        for (x, c) in [(-3.1, 0xE9E0CC), (3.0, 0xB6402E)] as [(Float, Int)] {
+        for (x, c) in [(-3.1, 0xE9E0CC), (3.0, 0xE05A48)] as [(Float, Int)] {
             add(SCNCylinder(radius: 0.022, height: 1.9), post, x, y0 + 0.95, -1.2)
             let um = Look.pbr(UIColor(hex: c), 0.85)
             um.isDoubleSided = true
@@ -3927,20 +3954,19 @@ final class VenueSet {
             add(box(0.55, 0.06, 1.2, 0.02), Look.pbr(UIColor(hex: 0xEDE4D2), 0.9), x + 0.1, y0 + 0.28, -1.1, rot: (0, 0.3, 0))
         }
 
+        // 高い位置の太陽(向こう側から射して輪郭と砂浜を照らす)
         let l = SCNLight()
         l.type = .directional
-        l.color = UIColor(hex: 0xFF9A52)
-        l.intensity = 1.6 * VenueSet.lumens * Tune.rim
+        l.color = UIColor(hex: 0xFFF6E6)
+        l.intensity = 0.8 * VenueSet.lumens * Tune.rim
         let ln = SCNNode()
         ln.light = l
-        ln.position = SCNVector3(0, 1.5, -10)
-        ln.look(at: SCNVector3(0, 0.1, 0))
-        west.addChildNode(ln)
-        keyLight(0xFFE0B8, 3.3, 0.3, 1.95, 0.7, inner: 55, outer: 120)
-        omni(0xFFDDC0, 1.5, 0, 1.0, 1.5, reach: 6)
-        omni(0xFF8A3A, 0.6, -1.75, 0.85, -2.1, reach: 5)
-        omni(0xFF8A3A, 0.6, 1.75, 0.85, -2.1, reach: 5)
-        dust(0xFFD9A0, rate: 6, size: 0.006, life: 9, box: (4, 1.2, 3), at: SCNVector3(0, 0.5, -0.8), alpha: 0.6, rise: 0.002, add: true)
+        ln.position = SCNVector3(2.6, 6, -4.2)
+        ln.look(at: SCNVector3(0, 0, 0))
+        root.addChildNode(ln)
+        // 頭上の布ごしのやわらかい光と、砂からの照り返し
+        keyLight(0xFFF6E6, 0.9, 0.3, 1.95, 0.7, inner: 60, outer: 125)
+        omni(0xFFF3E2, 1.35, 0, 1.0, 1.5, reach: 6)
     }
 }
 
