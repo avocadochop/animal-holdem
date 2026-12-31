@@ -38,9 +38,9 @@ jobs:
   preview:
     strategy:
       fail-fast: false
-      matrix: { os: [macos-latest, macos-26-intel] }
+      matrix: { os: [macos-latest, macos-15, macos-26-intel] }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
@@ -52,7 +52,7 @@ jobs:
           xcodebuild -version | tee out/xcode.txt
           date -u +"start %T" > out/time.txt
           xcodebuild -project AnimalHoldem.xcodeproj -scheme AnimalHoldem -configuration Debug \
-            -sdk iphonesimulator -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=YES ARCHS=$(uname -m) \
+            -sdk iphonesimulator -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=YES ARCHS=$(uname -m) SWIFT_OPTIMIZATION_LEVEL=-O \
             OTHER_SWIFT_FLAGS='$(inherited) -Xfrontend -warn-long-expression-type-checking=1500' build > build/sim.log 2>&1 && echo ok > out/result.txt || { echo failed > out/result.txt; exit 1; }
       - name: Report the compile result
         if: always()
@@ -63,7 +63,8 @@ jobs:
         env: { TOKEN: "${{ github.token }}", OS: "${{ matrix.os }}" }
       - name: Screenshots
         run: bash .github/shots.sh
-        timeout-minutes: 18
+        timeout-minutes: 25
+        env: { TOKEN: "${{ github.token }}", OS: "${{ matrix.os }}" }
       - name: Share results on a branch
         if: always()
         run: |

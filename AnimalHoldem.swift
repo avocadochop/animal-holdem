@@ -4802,6 +4802,13 @@ nonisolated enum Demo {
     }
     static var autoPlay: Bool { args.contains("-auto") }
     static var peek: Bool { args.contains("-peek") }
+    /// 描画の遅い撮影環境向けに解像度を下げる
+    static var tiny: Bool { args.contains("-tiny") }
+    /// 撮影スクリプトに「準備ができた」ことを知らせる
+    static func mark(_ name: String) {
+        guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        try? Data().write(to: dir.appendingPathComponent("demo-" + name))
+    }
     static var screen: String? {
         guard let i = args.firstIndex(of: "-screen"), i + 1 < args.count else { return nil }
         return args[i + 1]
@@ -5222,6 +5229,9 @@ final class Stage: ObservableObject {
         let hi = quality == .high
         view.antialiasingMode = hi ? .multisampling4X : .multisampling2X
         view.contentScaleFactor = hi ? min(UIScreen.main.scale, 2.5) : 1.5
+        #if DEBUG
+        if Demo.tiny { view.contentScaleFactor = 1.2; view.antialiasingMode = .none }
+        #endif
         camera.wantsDepthOfField = hi
         camera.fStop = 1.1
         camera.apertureBladeCount = 7
@@ -6247,6 +6257,9 @@ struct RootScreen: View {
             let s = hub.snapshot
             await stage.prepare(animals: s?.seats.map(\.player.animal) ?? [], venue: hub.rules.venue)
             if let s = hub.snapshot { stage.reset(); stage.apply(s) }
+            #if DEBUG
+            Demo.mark("ready")
+            #endif
             return
         }
         var cast = hub.players
@@ -6266,6 +6279,9 @@ struct RootScreen: View {
             stage.configure(players: Array(list.prefix(7)), mySeat: 0)
         }
         stage.titleShot()
+        #if DEBUG
+        Demo.mark("ready")
+        #endif
     }
 
     private func applySettings() {
@@ -6285,8 +6301,10 @@ struct RootScreen: View {
             hub.addCPU(); hub.addCPU()
             if Demo.screen != "lobby" { hub.startGame() }
             if Demo.args.contains("-emote") {
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                while stage.loading || hub.snapshot == nil { try? await Task.sleep(nanoseconds: 500_000_000) }
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
                 while true {
+                    Demo.mark("emote")
                     hub.emote()
                     try? await Task.sleep(nanoseconds: 9_000_000_000)
                     stage.neckEmote(from: 2, to: 3)
