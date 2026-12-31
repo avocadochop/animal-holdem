@@ -3104,13 +3104,15 @@ final class CharacterRig {
         let c = p.neckColor, bulk = p.model.bulk
         return (node, { from, mid, to in
             let pts = (0...22).map { k -> V3 in
+                // 襟元からいったん真上へ伸び、弧を描いて頭へ向かう
                 let t = Float(k) / 22, u = 1 - t
-                return from * (u * u) + mid * (2 * u * t) + to * (t * t)
+                let up = from + V3(0, min(0.24, vlen(mid - from) * 0.8), 0)
+                return from * (u * u * u) + up * (3 * u * u * t) + mid * (3 * u * t * t) + to * (t * t * t)
             }
             let length = zip(pts, pts.dropFirst()).reduce(Float(0)) { $0 + vlen($1.1 - $1.0) }
             for (i, n) in layers.enumerated() {
                 let f = Float(i) / Float(max(1, layers.count - 1))
-                var m = Shape.tube(pts, radius: { t in (0.066 - 0.018 * sin(t * .pi)) * bulk + f * 0.013 }, sides: 16)
+                var m = Shape.tube(pts, radius: { t in (0.066 - 0.018 * sin(t * .pi) + 0.032 * exp(-t * 9)) * bulk + f * 0.013 }, sides: 16)
                 for k in 0..<m.count { m.uv[k * 2] *= 3; m.uv[k * 2 + 1] *= max(1, length / 0.12) }
                 let g = i == 0 ? Float(0.55) : 0.66 + 0.6 * f
                 m.col.reserveCapacity(m.count * 4)
@@ -3149,7 +3151,7 @@ final class CharacterRig {
                 let wob = sin(Float(t) * 7) * 0.02 * min(1, k)
                 let end = base + (goal - base) * k + V3(0, sin(min(1, k) * .pi) * 0.10, 0)
                 let mid = (base + end) * 0.5 + V3(wob, 0.26 * min(1, k), 0)
-                tube.update(base - V3(0, 0.03, 0), mid, end + V3(0, 0.02, 0))
+                tube.update(base + V3(0, -0.05, 0.035), mid, end + V3(0, 0.02, 0))
                 let d = look - (end + V3(0, 0.10, 0))
                 let flat = (d.x * d.x + d.z * d.z).squareRoot()
                 let sniff = t > grow && t < grow + hold ? sin(Float(t - grow) * 6) * 0.16 : 0
@@ -3204,7 +3206,9 @@ nonisolated enum Venue: Int, Codable, CaseIterable, Sendable, Identifiable {
     var title: String { ["古びたバー", "カジノVIPルーム", "リゾート地の海辺"][rawValue] }
     var subtitle: String { ["灯りを落とした雨の夜、煙とネオン", "摩天楼を見下ろす特別室", "抜ける青空、白い砂浜と碧い海"][rawValue] }
     /// 自動露出は画面の平均を明るめに揃えるため、夜の会場ほど下げて雰囲気を保つ
-    var exposure: CGFloat { [-3.2, -2.1, -0.3][rawValue] }
+    var exposure: CGFloat { [-1.3, -1.4, 1.2][rawValue] }
+    /// 手札をのぞくときの紙の明るさ(日なたでは白く飛ぶので抑える)
+    var peekCard: CGFloat { [0.78, 0.62, 0.34][rawValue] }
     var icon: String { ["wineglass", "crown", "beach.umbrella"][rawValue] }
 }
 
@@ -3319,7 +3323,7 @@ nonisolated struct VenuePixels: Sendable {
                 return (c.x, c.y, c.z, a * (0.80 + 0.20 * light))
             }
             m["env"] = sky { u, h in
-                VenuePixels.daySky(u, h) + Zoo.rgb(0xFFF6E0) * blob(u, h, 0.60, 0.72, 0.20)
+                mixv(VenuePixels.daySky(u, h), Zoo.rgb(h > 0 ? 0xE4EDF0 : 0xE6D6B4), 0.32) + Zoo.rgb(0xFFF6E0) * blob(u, h, 0.60, 0.72, 0.20)
             }
         }
         return VenuePixels(maps: m)
@@ -3342,6 +3346,12 @@ final class VenueSet {
     let venue: Venue
     private let px: VenuePixels
     static let floorY: Float = -0.78
+    /// 自分の側からの補助光(振り返るときと手札をのぞくときだけ弱める)
+    private(set) var fill: SCNNode?
+    func dimFill(_ on: Bool) { fill?.light?.intensity = fillPower * (on ? 0.4 : 1) }
+    /// 手札をのぞく間は、目の前のカードが白く飛ばない強さまで落とす
+    func peekFill(_ on: Bool) { fill?.light?.intensity = on ? min(fillPower, VenueSet.lumens * 1.5) : fillPower }
+    private var fillPower: CGFloat = 0
 
     static func load(_ v: Venue) async -> VenueSet {
         let p = await Task.detached(priority: .userInitiated) { VenuePixels.make(v) }.value
@@ -3394,6 +3404,7 @@ final class VenueSet {
         n.light = l
         n.position = SCNVector3(x, y, z)
         root.addChildNode(n)
+        if z > 1 && fill == nil { fill = n; fillPower = l.intensity }
         return n
     }
 
@@ -3565,6 +3576,18 @@ final class VenueSet {
             add(box(0.05, 0.95, 10), panel, s * 3.27, y0 + 0.47, 0)
             add(box(0.10, 0.06, 10, 0.01), dark, s * 3.25, y0 + 0.97, 0)
         }
+        // 自分の背後の壁(振り返ったときに見える)
+        add(SCNPlane(width: 10, height: 3.6), brick, 0, y0 + 1.8, 4.3, rot: (0, .pi, 0))
+        add(box(10, 0.95, 0.05), panel, 0, y0 + 0.47, 4.27)
+        add(box(10, 0.06, 0.10, 0.01), dark, 0, y0 + 0.97, 4.25)
+        add(box(1.15, 2.25, 0.08, 0.01), dark, -1.1, y0 + 1.12, 4.24)
+        add(box(0.92, 2.05, 0.05, 0.01), panel, -1.1, y0 + 1.05, 4.20)
+        add(SCNPlane(width: 0.56, height: 0.62), Look.glow(UIColor(hex: 0x2C4A66), 0.8), -1.1, y0 + 1.60, 4.17, rot: (0, .pi, 0))
+        add(SCNSphere(radius: 0.03), Look.pbr(UIColor(hex: 0xB98A3A), 0.25, metal: 1), -0.74, y0 + 1.0, 4.15)
+        for x in [Float(-2.3), 0.35, 2.0] {
+            add(SCNSphere(radius: 0.06), Look.glow(UIColor(hex: 0xFFA850), 1.3), x, y0 + 1.75, 4.15)
+            halo(0xFF9434, 1.7, 0.36, x, y0 + 1.75, 4.10)
+        }
         // ネオンサイン
         let neon = Look.image("neon") {
             Canvas.image(512, 256, opaque: false) { g in
@@ -3623,7 +3646,7 @@ final class VenueSet {
         add(Look.geometry(Shape.lathe(shade, sides: 32), sm), sm, 0, 1.42, 0)
 
         keyLight(0xFFCE98, 2.7, 0, 1.85, 0.05, inner: 30, outer: 88)
-        omni(0xFFC288, 0.95, 0, 0.95, 1.30, reach: 6)
+        omni(0xFFC288, 2.4, 0, 1.6, 2.3, reach: 8)
         omni(0xFF9640, 0.55, -0.9, 1.15, -1.85, reach: 6)
         omni(0xFF9640, 0.55, 0.9, 1.15, -1.85, reach: 6)
         omni(0xFF2F60, 1.0, -2.35, 0.9, -1.9, reach: 6)
@@ -3721,6 +3744,18 @@ final class VenueSet {
             }
         }
         add(SCNPlane(width: 12, height: 10), Look.pbr(UIColor(hex: 0x1E1210), 0.6), 0, y0 + 3.3, 0, rot: (.pi / 2, 0, 0))
+        // 自分の背後の壁と両開きの扉
+        add(SCNPlane(width: 10, height: 3.6), panel, 0, y0 + 1.8, 4.3, rot: (0, .pi, 0))
+        add(box(2.0, 2.5, 0.06, 0.01), gold, 0, y0 + 1.25, 4.26)
+        for s in [Float(-1), 1] {
+            add(box(0.92, 2.38, 0.06, 0.02), Look.pbr(tex("panel"), 0.3), s * 0.475, y0 + 1.19, 4.22)
+            add(SCNCylinder(radius: 0.016, height: 0.5), gold, s * 0.10, y0 + 1.15, 4.15)
+            let c3 = drape(1.5, 3.0, folds: 8, depth: 0.06, velvet())
+            c3.position = SCNVector3(s * 2.0, y0 + 1.6, 4.15)
+            root.addChildNode(c3)
+            add(SCNCylinder(radius: 0.045, height: 0.20), Look.glow(UIColor(hex: 0xFFDFA8), 1.5), s * 1.17, y0 + 1.95, 4.15)
+            halo(0xFFB860, 1.6, 0.42, s * 1.17, y0 + 1.95, 4.08)
+        }
         // シャンデリア
         for (cx, cz, sc) in [(-1.35, -2.4, 0.8), (1.35, -2.4, 0.8), (0, 0.05, 1.15)] as [(Float, Float, Float)] {
             let ch = SCNNode()
@@ -3746,7 +3781,7 @@ final class VenueSet {
         add(SCNCylinder(radius: 0.16, height: 0.80), panel, -1.55, -0.40, -2.75)
 
         keyLight(0xFFE8CA, 2.7, 0, 1.95, 0.15, inner: 50, outer: 110)
-        omni(0xFFE2C0, 2.0, 0, 1.05, 1.35, reach: 6)
+        omni(0xFFE2C0, 5.0, 0, 1.6, 2.3, reach: 8)
         omni(0xFFB45C, 2.2, -1.9, 1.25, -1.8, reach: 6)
         omni(0xFFB45C, 2.2, 1.9, 1.25, -1.8, reach: 6)
         omni(0x8A94FF, 0.9, 0, 1.5, -2.2, reach: 6)
@@ -3955,18 +3990,21 @@ final class VenueSet {
         }
 
         // 高い位置の太陽(向こう側から射して輪郭と砂浜を照らす)
+        // 平行光は強さの単位が違うので、遠くに置いた点光源を太陽にする
         let l = SCNLight()
-        l.type = .directional
-        l.color = UIColor(hex: 0xFFF6E6)
-        l.intensity = 0.8 * VenueSet.lumens * Tune.rim
+        l.type = .omni
+        l.color = UIColor(hex: 0xFFF4DE)
+        l.intensity = 0.7 * 40 * 40 * VenueSet.lumens * Tune.rim
+        l.attenuationStartDistance = 0
+        l.attenuationEndDistance = 4000
+        l.attenuationFalloffExponent = 2
         let ln = SCNNode()
         ln.light = l
-        ln.position = SCNVector3(2.6, 6, -4.2)
-        ln.look(at: SCNVector3(0, 0, 0))
+        ln.position = SCNVector3(13.4, 31, -21.7)       // 約40m先
         root.addChildNode(ln)
         // 頭上の布ごしのやわらかい光と、砂からの照り返し
         keyLight(0xFFF6E6, 0.9, 0.3, 1.95, 0.7, inner: 60, outer: 125)
-        omni(0xFFF3E2, 1.35, 0, 1.0, 1.5, reach: 6)
+        omni(0xFFF3E2, 3.0, 0, 1.6, 2.3, reach: 8)
     }
 }
 
@@ -5166,6 +5204,9 @@ final class CardNode {
         front.materials = [m]
     }
 
+    /// 顔の近くで見るときの紙の明るさ
+    func dim(_ k: CGFloat) { front.materials.first?.diffuse.intensity = k }
+
     func highlight(_ on: Bool) {
         guard let m = front.materials.first else { return }
         m.emission.contents = on ? UIColor(hex: 0x6A5522) : UIColor.black
@@ -5216,7 +5257,8 @@ final class Stage: ObservableObject {
     private var aimYaw: Float = 0, aimPitch: Float = 0
     private var portraitMode = false
     private var generation = 0
-    private var emoting = false
+    /// 自分が首をのばしている間(名札を隠す)
+    @Published private(set) var emoting = false
     private var selfRig: SCNNode?
 
     static let feltR: Float = 0.74, seatR: Float = 0.98
@@ -5247,14 +5289,14 @@ final class Stage: ObservableObject {
         camera.bloomIntensity = 0.45
         camera.bloomThreshold = 0.95
         camera.bloomBlurRadius = 12
-        camera.vignettingIntensity = 0.75
-        camera.vignettingPower = 0.8
+        camera.vignettingIntensity = 0.30
+        camera.vignettingPower = 0.5
         camera.contrast = 0.12
         camera.saturation = 1.06
         camera.grainIntensity = 0.06
         camera.grainScale = 1.0
         camera.grainIsColored = false
-        camera.colorFringeStrength = 0.35
+        camera.colorFringeStrength = 0.12
         camNode.camera = camera
         camSway.addChildNode(camNode)
         camBase.addChildNode(camSway)
@@ -5429,6 +5471,7 @@ final class Stage: ObservableObject {
         layoutKey = key
         generation += 1
         emoting = false
+        venueSet?.dimFill(false)
         selfRig?.removeFromParentNode()
         selfRig = nil
         mySeat = me
@@ -5596,11 +5639,11 @@ final class Stage: ObservableObject {
         // カードと手元を照らす小さな灯り
         let l = SCNLight()
         l.type = .omni
-        l.intensity = 90
+        l.intensity = VenueSet.lumens * 0.06
         l.color = UIColor(hex: 0xFFE8CC)
         l.attenuationStartDistance = 0
-        l.attenuationEndDistance = 0.7
-        l.attenuationFalloffExponent = 1
+        l.attenuationEndDistance = 3
+        l.attenuationFalloffExponent = 2
         let n = SCNNode()
         n.light = l
         n.position = SCNVector3(0, 0.18, 0.28)
@@ -5614,6 +5657,7 @@ final class Stage: ObservableObject {
         peeking = can
         if can, let h = s?.myHole {
             peekCards[0].set(h[0]); peekCards[1].set(h[1])
+            peekCards.forEach { $0.dim((wantedVenue ?? .bar).peekCard) }
             peekRig.isHidden = false
             Sound.shared.play(.card, volume: 0.6)
             Haptic.tap()
@@ -5622,6 +5666,7 @@ final class Stage: ObservableObject {
         SCNTransaction.begin()
         SCNTransaction.animationDuration = can ? 0.26 : 0.18
         SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: can ? .easeOut : .easeIn)
+        venueSet?.peekFill(can)
         peekRig.position = SCNVector3(0, can ? -0.062 : -0.42, can ? -0.33 : -0.33)
         if quality == .high {
             camera.focusDistance = can ? 0.34 : 1.7
@@ -5639,7 +5684,9 @@ final class Stage: ObservableObject {
         guard slots.indices.contains(a), slots.indices.contains(b), a != b else { return }
         let cards = ground(b, b == mySeat ? 0.485 : 0.56)
         let dir = vnorm(ground(a, Stage.seatR) - cards)
-        let headAt = cards + dir * 0.20 + V3(0, 0.30, 0)
+        // 自分のときは相手の正面に回り込み、隠した手札とにらむ顔の両方が見えるようにする
+        let out = vnorm(cards)
+        let headAt = a == mySeat ? out * 0.15 + dir * 0.10 + V3(0, 0.33, 0) : cards + dir * 0.20 + V3(0, 0.30, 0)
         let gen = generation
         func later(_ t: Double, _ f: @escaping @MainActor () -> Void) {
             Task { [weak self] in
@@ -5683,8 +5730,8 @@ final class Stage: ObservableObject {
             if quality == .high { camera.focusDistance = focus }
             SCNTransaction.commit()
         }
-        let atCards = turn(to: cards, from: eye)
-        fly(eye, atCards, 0.42, 1.1, .easeInEaseOut)
+        let atCards = turn(to: out * 0.76 + V3(0, 0.15, 0), from: eye)
+        fly(eye, atCards, 0.60, 1.1, .easeInEaseOut)
         // 振り返ると、席に残った自分の体と長い首が見える
         let mine = ground(a, Stage.seatR)
         later(1.75) {
@@ -5701,6 +5748,7 @@ final class Stage: ObservableObject {
             tube.update(from, (from + to) * 0.5 + V3(0, 0.22, 0), to)
             self.scene.rootNode.addChildNode(holder)
             self.selfRig = holder
+            self.venueSet?.dimFill(true)
         }
         later(1.95) {
             var back = turn(to: mine + V3(0, 0.20, 0), from: eye)
@@ -5714,6 +5762,7 @@ final class Stage: ObservableObject {
         later(3.95) {
             self.selfRig?.removeFromParentNode()
             self.selfRig = nil
+            self.venueSet?.dimFill(false)
         }
         later(4.25) {
             self.emoting = false
@@ -6725,12 +6774,15 @@ struct TableView: View {
                 ZStack {
                     lookPad
                     ForEach(s.seats.filter { $0.id != s.mySeat }) { v in tag(v, s, geo) }
+                        .opacity(stage.emoting ? 0 : 1)
+                        .animation(.easeInOut(duration: 0.25), value: stage.emoting)
                     VStack(spacing: 6) {
                         topBar(s)
                         if let t = toast { Text(t).font(.system(size: 12)).foregroundStyle(.white).padding(8).panel() }
-                        if let r = result(s) { banner(r) }
                         Spacer()
                     }
+                    // 公開された手札(名札)に重ならない、卓の手前側に出す
+                    if let r = result(s) { banner(r).position(x: geo.size.width / 2, y: geo.size.height * 0.70).allowsHitTesting(false) }
                     VStack { Spacer(); bottom(s, geo.size) }
                     if s.event == .gameOver { GameOverView(hub: hub, snapshot: s) }
                 }
@@ -6804,7 +6856,7 @@ struct TableView: View {
         let inset = geo.frame(in: .global).origin
         let p = stage.tags[v.id] ?? CGPoint(x: -500, y: 0)
         let x = min(max(p.x - inset.x, 52), geo.size.width - 52)
-        let y = min(max(p.y - inset.y - 24, 80), geo.size.height - 120)
+        let y = min(max(p.y - inset.y - 24, v.revealed.isEmpty ? 80 : 104), geo.size.height - 120)
         let turn = s.toAct == v.id && s.event == .turn
         return VStack(spacing: 2) {
             if !v.revealed.isEmpty {
