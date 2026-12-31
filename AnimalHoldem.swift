@@ -1,0 +1,5788 @@
+//
+//  AnimalHoldem.swift  —  アニマル・ホールデム
+//
+//  iPhone用 テキサスホールデム(1ファイル完結 / 外部素材なし / iOS 16以上)
+//
+//  ■ 入れ方
+//    README.md を参照(Macがなくても、GitHub が作ったアプリを Windows から iPhone に入れられます)。
+//    Mac がある場合は、Xcode の新規 iOS App の「〇〇App.swift」をこの中身に置き換えても動きます。
+//
+//  ■ 友達との対戦
+//    同じ Wi-Fi、または誰かの「インターネット共有(テザリング)」に全員がつながった状態で、
+//    1人が「部屋を作る」→ 表示された7文字のコードを友達が「部屋に入る」で入力します。
+//    初回だけ「ローカルネットワーク」の許可を求められるので「許可」を選んでください。
+//
+
+import SwiftUI
+import Combine
+import UIKit
+import SceneKit
+import Network
+import AVFoundation
+
+// MARK: - 1. カードと役判定
+
+nonisolated enum Suit: Int, Codable, CaseIterable, Sendable {
+    case spade = 0, heart, diamond, club
+    var symbol: String { ["♠", "♥", "♦", "♣"][rawValue] }
+    var isRed: Bool { self == .heart || self == .diamond }
+}
+
+nonisolated struct Card: Hashable, Codable, Sendable {
+    let rank: Int   // 2...14 (14 = A)
+    let suit: Suit
+
+    var rankLabel: String {
+        switch rank {
+        case 14: return "A"
+        case 13: return "K"
+        case 12: return "Q"
+        case 11: return "J"
+        default: return "\(rank)"
+        }
+    }
+
+    static let fullDeck: [Card] = Suit.allCases.flatMap { s in (2...14).map { Card(rank: $0, suit: s) } }
+}
+
+nonisolated enum HandRank {
+    static let names = ["ハイカード", "ワンペア", "ツーペア", "スリーカード", "ストレート",
+                        "フラッシュ", "フルハウス", "フォーカード", "ストレートフラッシュ", "ロイヤルフラッシュ"]
+
+    /// 5〜7枚(それ未満でも可)のカードの強さ。大きいほど強い。
+    /// 上位4bit = 役カテゴリ、以下4bit×5 = キッカー。
+    static func score(_ cards: [Card]) -> Int {
+        var s0 = 0, s1 = 0, s2 = 0, s3 = 0
+        for c in cards {
+            let bit = 1 << c.rank
+            switch c.suit {
+            case .spade: s0 |= bit
+            case .heart: s1 |= bit
+            case .diamond: s2 |= bit
+            case .club: s3 |= bit
+            }
+        }
+        return score(s0, s1, s2, s3)
+    }
+
+    static func score(_ s0: Int, _ s1: Int, _ s2: Int, _ s3: Int) -> Int {
+        let any = s0 | s1 | s2 | s3
+        var flush = 0
+        if s0.nonzeroBitCount >= 5 { flush = s0 }
+        else if s1.nonzeroBitCount >= 5 { flush = s1 }
+        else if s2.nonzeroBitCount >= 5 { flush = s2 }
+        else if s3.nonzeroBitCount >= 5 { flush = s3 }
+
+        if flush != 0 {
+            let sf = straightHigh(flush)
+            if sf > 0 { return pack(8, sf, 0, 0, 0, 0) }
+        }
+        let four = s0 & s1 & s2 & s3
+        if four != 0 {
+            let q = top(four)
+            return pack(7, q, top(any & ~(1 << q)), 0, 0, 0)
+        }
+        let three = (s0 & s1 & s2) | (s0 & s1 & s3) | (s0 & s2 & s3) | (s1 & s2 & s3)
+        let two = (s0 & s1) | (s0 & s2) | (s0 & s3) | (s1 & s2) | (s1 & s3) | (s2 & s3)
+        if three != 0 {
+            let t = top(three)
+            let rest = two & ~(1 << t)
+            if rest != 0 { return pack(6, t, top(rest), 0, 0, 0) }
+        }
+        if flush != 0 { return packTop(5, flush, 5) }
+        let st = straightHigh(any)
+        if st > 0 { return pack(4, st, 0, 0, 0, 0) }
+        if three != 0 {
+            let t = top(three)
+            let r = any & ~(1 << t)
+            let k1 = top(r)
+            return pack(3, t, k1, top(r & ~(1 << k1)), 0, 0)
+        }
+        if two != 0 {
+            let p1 = top(two)
+            let rest = two & ~(1 << p1)
+            if rest != 0 {
+                let p2 = top(rest)
+                return pack(2, p1, p2, top(any & ~(1 << p1) & ~(1 << p2)), 0, 0)
+            }
+            let r = any & ~(1 << p1)
+            let k1 = top(r)
+            let r2 = r & ~(1 << k1)
+            let k2 = top(r2)
+            return pack(1, p1, k1, k2, top(r2 & ~(1 << k2)), 0)
+        }
+        return packTop(0, any, 5)
+    }
+
+    static func category(_ score: Int) -> Int { score >> 20 }
+
+    static func name(_ score: Int) -> String {
+        let cat = category(score)
+        if cat == 8 && (score >> 16) & 15 == 14 { return names[9] }
+        return names[min(cat, 8)]
+    }
+
+    /// 7枚から最強の5枚を選ぶ(勝ち札のハイライト用)
+    static func bestFive(_ cards: [Card]) -> [Card] {
+        guard cards.count > 5 else { return cards }
+        var best: [Card] = [], bestScore = -1
+        let n = cards.count
+        for mask in 0..<(1 << n) where mask.nonzeroBitCount == 5 {
+            let pick = (0..<n).filter { mask & (1 << $0) != 0 }.map { cards[$0] }
+            let s = score(pick)
+            if s > bestScore { bestScore = s; best = pick }
+        }
+        return best
+    }
+
+    private static func top(_ m: Int) -> Int { m == 0 ? 0 : Int.bitWidth - 1 - m.leadingZeroBitCount }
+
+    private static func straightHigh(_ mask: Int) -> Int {
+        var m = mask
+        if m & (1 << 14) != 0 { m |= 2 }            // A を 1 としても扱う
+        let run = m & (m << 1) & (m << 2) & (m << 3) & (m << 4)
+        return top(run)
+    }
+
+    private static func pack(_ c: Int, _ a: Int, _ b: Int, _ d: Int, _ e: Int, _ f: Int) -> Int {
+        (c << 20) | (a << 16) | (b << 12) | (d << 8) | (e << 4) | f
+    }
+
+    private static func packTop(_ c: Int, _ mask: Int, _ count: Int) -> Int {
+        var m = mask, out = c
+        for _ in 0..<count {
+            let t = top(m)
+            out = (out << 4) | t
+            if t > 0 { m &= ~(1 << t) }
+        }
+        return out
+    }
+}
+
+// MARK: - 2. ゲームエンジン(ルール)
+
+nonisolated enum Street: Int, Codable, Sendable {
+    case preflop = 0, flop, turn, river, showdown
+    var title: String { ["プリフロップ", "フロップ", "ターン", "リバー", "ショーダウン"][rawValue] }
+}
+
+nonisolated enum PlayerAction: Codable, Equatable, Sendable {
+    case fold
+    case check
+    case call
+    /// そのストリートの合計ベット額を `to` にする
+    case raise(to: Int)
+}
+
+nonisolated struct LegalActions: Codable, Equatable, Sendable {
+    var toCall = 0              // コールに必要な追加額(持ちチップで上限)
+    var canCheck = false
+    var canRaise = false
+    var minRaiseTo = 0          // レイズ後の合計(最小)
+    var maxRaiseTo = 0          // オールイン時の合計
+    var currentBet = 0
+}
+
+nonisolated struct EngineSeat: Codable, Sendable {
+    var chips: Int
+    var bet = 0                 // 現ストリートのベット
+    var committed = 0           // ハンド通算
+    var folded = false
+    var allIn = false
+    var out = false             // 脱落
+    var hole: [Card] = []
+    var acted = false
+    var levelWhenActed = 0
+
+    var inHand: Bool { !out && !folded && !hole.isEmpty }
+    var canAct: Bool { inHand && !allIn }
+}
+
+nonisolated struct PotShare: Codable, Equatable, Sendable {
+    var amount: Int
+    var winners: [Int]
+    var shares: [Int]           // winners と同順
+    var isRefund: Bool
+}
+
+/// テキサスホールデム(ノーリミット)のルールだけを担当する純粋なロジック。
+nonisolated struct HoldemEngine: Sendable {
+    private(set) var seats: [EngineSeat]
+    private(set) var board: [Card] = []
+    private(set) var street: Street = .preflop
+    private(set) var dealer: Int
+    private(set) var toAct: Int?
+    private(set) var currentBet = 0
+    private(set) var minRaise = 0
+    private(set) var smallBlind = 0
+    private(set) var bigBlind = 0
+    private(set) var sbSeat = 0
+    private(set) var bbSeat = 0
+    private var deck: [Card] = []
+
+    init(chips: [Int], firstDealer: Int = 0) {
+        seats = chips.map { EngineSeat(chips: $0, out: $0 <= 0) }
+        dealer = firstDealer
+    }
+
+    var aliveSeats: [Int] { seats.indices.filter { !seats[$0].out } }
+    var contenders: [Int] { seats.indices.filter { seats[$0].inHand } }
+    var potTotal: Int { seats.reduce(0) { $0 + $1.committed } }
+    var isHandDecided: Bool { contenders.count <= 1 }
+
+    private func next(after i: Int, where ok: (EngineSeat) -> Bool) -> Int? {
+        for k in 1...seats.count {
+            let j = (i + k) % seats.count
+            if ok(seats[j]) { return j }
+        }
+        return nil
+    }
+
+    // MARK: ハンド開始
+
+    mutating func startHand(small: Int, big: Int, deck newDeck: [Card], moveButton: Bool) {
+        for i in seats.indices {
+            let c = seats[i].chips
+            seats[i] = EngineSeat(chips: c, out: c <= 0)
+        }
+        board = []
+        street = .preflop
+        deck = newDeck
+        smallBlind = small
+        bigBlind = big
+        if moveButton || seats[dealer].out {
+            dealer = next(after: dealer) { !$0.out } ?? dealer
+        }
+        let headsUp = aliveSeats.count == 2
+        sbSeat = headsUp ? dealer : (next(after: dealer) { !$0.out } ?? dealer)
+        bbSeat = next(after: sbSeat) { !$0.out } ?? sbSeat
+
+        for _ in 0..<2 {
+            for k in 1...seats.count {
+                let j = (dealer + k) % seats.count
+                if !seats[j].out { seats[j].hole.append(deck.removeLast()) }
+            }
+        }
+        put(small, from: sbSeat)
+        put(big, from: bbSeat)
+        currentBet = big
+        minRaise = big
+        toAct = nil
+        seekNextActor(from: bbSeat)
+    }
+
+    private mutating func put(_ amount: Int, from i: Int) {
+        let a = min(amount, seats[i].chips)
+        seats[i].chips -= a
+        seats[i].bet += a
+        seats[i].committed += a
+        if seats[i].chips == 0 { seats[i].allIn = true }
+    }
+
+    private func needsAction(_ s: EngineSeat) -> Bool {
+        s.canAct && (!s.acted || s.bet < currentBet)
+    }
+
+    private mutating func seekNextActor(from i: Int) {
+        toAct = nil
+        guard contenders.count > 1 else { return }
+        // 残り1人だけが行動可能で、払う額もなければベットは不要
+        let able = seats.indices.filter { seats[$0].canAct }
+        if able.count == 1, seats[able[0]].bet >= maxOtherBet(than: able[0]) { return }
+        if able.isEmpty { return }
+        toAct = next(after: i, where: needsAction)
+    }
+
+    private func maxOtherBet(than i: Int) -> Int {
+        seats.indices.filter { $0 != i && seats[$0].inHand }.map { seats[$0].bet }.max() ?? 0
+    }
+
+    // MARK: アクション
+
+    func legal(for i: Int) -> LegalActions {
+        let s = seats[i]
+        var l = LegalActions()
+        l.currentBet = currentBet
+        l.toCall = min(max(0, currentBet - s.bet), s.chips)
+        l.canCheck = s.bet >= currentBet
+        l.maxRaiseTo = s.bet + s.chips
+        // 不完全なオールインレイズでは、行動済みの人にレイズ権は戻らない
+        let reopened = !s.acted || currentBet - s.levelWhenActed >= minRaise
+        let othersCanRespond = seats.indices.contains { $0 != i && seats[$0].canAct }
+        l.canRaise = reopened && l.maxRaiseTo > currentBet && othersCanRespond
+        l.minRaiseTo = min(currentBet + minRaise, l.maxRaiseTo)
+        return l
+    }
+
+    /// 適用された(=正規化された)アクションを返す
+    @discardableResult
+    mutating func apply(_ action: PlayerAction) -> PlayerAction {
+        guard let i = toAct else { return .check }
+        let l = legal(for: i)
+        var done = action
+        switch action {
+        case .fold:
+            if l.canCheck { done = .check } else { seats[i].folded = true }
+        case .check:
+            if !l.canCheck { seats[i].folded = true; done = .fold }
+        case .call:
+            if l.canCheck { done = .check } else { put(currentBet - seats[i].bet, from: i) }
+        case .raise(let to):
+            if !l.canRaise {
+                if l.canCheck { done = .check } else { put(currentBet - seats[i].bet, from: i); done = .call }
+            } else {
+                let target = max(l.minRaiseTo, min(to, l.maxRaiseTo))
+                let step = target - currentBet
+                put(target - seats[i].bet, from: i)
+                if step >= minRaise { minRaise = step }
+                currentBet = target
+                done = .raise(to: target)
+            }
+        }
+        seats[i].acted = true
+        seats[i].levelWhenActed = currentBet
+        seekNextActor(from: i)
+        return done
+    }
+
+    // MARK: ストリート進行
+
+    /// ベットラウンド終了後に呼ぶ。次のカードを開いて新しい札を返す。
+    mutating func advanceStreet() -> [Card] {
+        guard street.rawValue < Street.river.rawValue, let nextStreet = Street(rawValue: street.rawValue + 1) else {
+            street = .showdown
+            return []
+        }
+        for i in seats.indices {
+            seats[i].bet = 0
+            seats[i].acted = false
+            seats[i].levelWhenActed = 0
+        }
+        currentBet = 0
+        minRaise = bigBlind
+        street = nextStreet
+        _ = deck.removeLast()   // バーンカード
+        let count = nextStreet == .flop ? 3 : 1
+        let new = (0..<count).map { _ in deck.removeLast() }
+        board += new
+        seekNextActor(from: dealer)
+        return new
+    }
+
+    // MARK: 精算
+
+    func potLayers() -> [(amount: Int, eligible: [Int], contributors: Int)] {
+        let levels = Set(seats.map(\.committed)).filter { $0 > 0 }.sorted()
+        var out: [(amount: Int, eligible: [Int], contributors: Int)] = []
+        var prev = 0
+        for lv in levels {
+            let payers = seats.indices.filter { seats[$0].committed >= lv }
+            let amount = (lv - prev) * payers.count
+            let eligible = payers.filter { seats[$0].inHand }
+            prev = lv
+            if eligible.isEmpty {
+                if out.isEmpty { out.append((amount, contenders, payers.count)) } else { out[out.count - 1].amount += amount }
+            } else if let last = out.last, last.eligible == eligible {
+                out[out.count - 1].amount += amount
+            } else {
+                out.append((amount, eligible, payers.count))
+            }
+        }
+        return out
+    }
+
+    /// ポットを分配してチップを加算する
+    mutating func settle() -> [PotShare] {
+        var result: [PotShare] = []
+        for pot in potLayers() {
+            var winners = pot.eligible
+            if winners.count > 1 {
+                let scores = winners.map { HandRank.score(seats[$0].hole + board) }
+                let best = scores.max() ?? 0
+                winners = zip(winners, scores).filter { $0.1 == best }.map { $0.0 }
+            }
+            guard !winners.isEmpty else { continue }
+            // 端数チップはボタンの左隣から順に
+            winners.sort { ($0 - dealer - 1 + seats.count) % seats.count < ($1 - dealer - 1 + seats.count) % seats.count }
+            let base = pot.amount / winners.count
+            let odd = pot.amount % winners.count
+            let shares = winners.indices.map { base + ($0 < odd ? 1 : 0) }
+            for (w, a) in zip(winners, shares) { seats[w].chips += a }
+            result.append(PotShare(amount: pot.amount, winners: winners, shares: shares,
+                                   isRefund: pot.contributors == 1))
+        }
+        for i in seats.indices { seats[i].bet = 0; seats[i].committed = 0 }
+        toAct = nil
+        return result
+    }
+
+    mutating func markBusted() -> [Int] {
+        let busted = seats.indices.filter { !seats[$0].out && seats[$0].chips == 0 }
+        for i in busted { seats[i].out = true }
+        return busted
+    }
+
+    #if DEBUG
+    /// 検証用
+    mutating func debugSet(hole: [[Card]], board b: [Card]) {
+        for i in seats.indices where i < hole.count { seats[i].hole = hole[i] }
+        board = b
+    }
+    #endif
+}
+
+// MARK: - 3. CPUの思考
+
+nonisolated enum CPULevel: Int, Codable, CaseIterable, Sendable {
+    case easy = 0, normal, hard
+    var title: String { ["やさしい", "ふつう", "つよい"][rawValue] }
+}
+
+/// 動物ごとの性格
+nonisolated struct Personality: Sendable {
+    var tight: Double       // 0=何でも参加 1=堅い
+    var aggression: Double  // 0=受け身 1=攻撃的
+    var bluff: Double       // ブラフ頻度
+}
+
+/// CPUに渡す情報。他人の手札は含まない(イカサマなし)。
+nonisolated struct BrainInput: Sendable {
+    var hole: [Card]
+    var board: [Card]
+    var pot: Int
+    var legal: LegalActions
+    var myBet: Int
+    var myChips: Int
+    var bigBlind: Int
+    var opponents: Int
+    var street: Street
+    var level: CPULevel
+    var person: Personality
+}
+
+nonisolated enum CPUBrain {
+    /// モンテカルロ法で勝率を見積もる(途中でメインスレッドを譲る)
+    static func equity(hole: [Card], board: [Card], opponents: Int, trials: Int) async -> Double {
+        guard opponents > 0 else { return 1 }
+        var deck = Card.fullDeck.filter { !hole.contains($0) && !board.contains($0) }
+        let need = 5 - board.count
+        var win = 0.0
+        for t in 0..<trials {
+            if t % 16 == 15 { await Task.yield() }
+            let draw = need + opponents * 2
+            for i in 0..<draw { deck.swapAt(i, Int.random(in: i..<deck.count)) }
+            let full = board + deck[0..<need]
+            let mine = HandRank.score(full + hole)
+            var tie = 1.0, lost = false
+            for o in 0..<opponents {
+                let k = need + o * 2
+                let s = HandRank.score(full + deck[k..<(k + 2)])
+                if s > mine { lost = true; break }
+                if s == mine { tie += 1 }
+            }
+            if !lost { win += 1 / tie }
+        }
+        return win / Double(trials)
+    }
+
+    static func decide(_ x: BrainInput) async -> PlayerAction {
+        let trials = [60, 160, 320][x.level.rawValue]
+        var eq = await equity(hole: x.hole, board: x.board, opponents: x.opponents, trials: trials)
+        let noise = [0.16, 0.06, 0.02][x.level.rawValue]
+        eq += Double.random(in: -noise...noise)
+
+        let l = x.legal
+        let fair = 1.0 / Double(x.opponents + 1)
+        let strength = eq / fair                        // 1.0 = 平均的な手
+        let potOdds = Double(l.toCall) / Double(max(1, x.pot + l.toCall))
+        // 大きなベットには相手の強いレンジを想定して割り引く
+        let pressure = x.level == .easy ? 0 : min(0.16, Double(l.toCall) / Double(max(1, x.pot)) * 0.12)
+        let effective = eq - pressure
+        let roll = Double.random(in: 0...1)
+        let aggr = x.person.aggression
+
+        func sized(_ fraction: Double) -> PlayerAction {
+            let base = l.currentBet + Int(Double(x.pot + l.toCall) * fraction)
+            let unit = max(1, x.bigBlind / 2)
+            var to = max(l.minRaiseTo, base / unit * unit)
+            // 残りがわずかになるならオールイン
+            if Double(to) > Double(l.maxRaiseTo) * 0.7 { to = l.maxRaiseTo }
+            return .raise(to: min(to, l.maxRaiseTo))
+        }
+
+        let raisedEnough = l.currentBet >= x.bigBlind * 12 && x.street == .preflop
+        if l.canRaise && !raisedEnough || (l.canRaise && eq > 0.78) {
+            if effective > 0.80 || strength > 2.9 {
+                if roll < 0.55 + aggr * 0.4 { return sized(Double.random(in: 0.6...1.1)) }
+            } else if strength > 1.75 || effective > 0.62 {
+                let brave = x.street == .preflop ? 0.9 : 0.6
+                if roll < 0.25 + aggr * 0.5 && l.toCall <= x.pot { return sized(Double.random(in: 0.4...0.75) * brave + 0.1) }
+            } else if l.canCheck || l.toCall <= x.bigBlind {
+                // ブラフ
+                let rate = x.person.bluff * (x.level == .easy ? 0.4 : 1.0) / Double(max(1, x.opponents))
+                if roll < rate && x.myChips > x.bigBlind * 6 { return sized(Double.random(in: 0.4...0.7)) }
+            }
+        }
+        if l.canCheck { return .check }
+
+        var margin = (x.person.tight - 0.45) * 0.14
+        if x.level == .easy { margin -= 0.08 }
+        if x.street == .preflop && l.toCall <= x.bigBlind { margin -= 0.05 }
+        // 自分のスタックの大半がかかるときは慎重に
+        if Double(l.toCall) > Double(x.myChips) * 0.5 { margin += 0.05 }
+        return effective > potOdds + margin ? .call : .fold
+    }
+}
+
+// MARK: - 4. 造形エンジン(SDF彫刻 → ポリゴン)
+//  外部の3Dモデルを使わず、動物をコードだけで彫刻してメッシュ化する。
+
+typealias V3 = SIMD3<Float>
+
+nonisolated func v3(_ x: Float, _ y: Float, _ z: Float) -> V3 { V3(x, y, z) }
+nonisolated func vdot(_ a: V3, _ b: V3) -> Float { a.x * b.x + a.y * b.y + a.z * b.z }
+nonisolated func vlen(_ a: V3) -> Float { vdot(a, a).squareRoot() }
+nonisolated func vnorm(_ a: V3) -> V3 { let l = vlen(a); return l > 1e-8 ? a / l : V3(0, 1, 0) }
+nonisolated func vcross(_ a: V3, _ b: V3) -> V3 {
+    V3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+nonisolated func clamp01(_ x: Float) -> Float { x < 0 ? 0 : (x > 1 ? 1 : x) }
+nonisolated func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float {
+    let t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t)
+}
+nonisolated func mixf(_ a: Float, _ b: Float, _ t: Float) -> Float { a + (b - a) * t }
+nonisolated func mixv(_ a: V3, _ b: V3, _ t: Float) -> V3 { a + (b - a) * t }
+
+/// 再現性のある乱数
+nonisolated struct Dice: Sendable {
+    var s: UInt32
+    init(_ seed: Int) { s = UInt32(truncatingIfNeeded: seed &* 7919 &+ 12345) | 1 }
+    mutating func next() -> Float {
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5
+        return Float(s & 0xFFFFFF) / Float(0x1000000)
+    }
+    mutating func range(_ a: Float, _ b: Float) -> Float { a + (b - a) * next() }
+}
+
+nonisolated enum Noise {
+    static func hash(_ x: Int, _ y: Int, _ z: Int = 0) -> Float {
+        var h = UInt32(truncatingIfNeeded: x &* 374761393 &+ y &* 668265263 &+ z &* 1274126177)
+        h = (h ^ (h >> 13)) &* 1274126177
+        h ^= h >> 16
+        return Float(h & 0xFFFF) / 65535
+    }
+    /// period でタイル化できる値ノイズ
+    static func value(_ x: Float, _ y: Float, period: Int = 4096, seed: Int = 0) -> Float {
+        let fx = x.rounded(.down), fy = y.rounded(.down)
+        let tx = x - fx, ty = y - fy
+        let ux = tx * tx * (3 - 2 * tx), uy = ty * ty * (3 - 2 * ty)
+        func m(_ v: Int) -> Int { let r = v % period; return r < 0 ? r + period : r }
+        let x0 = m(Int(fx)), y0 = m(Int(fy)), x1 = m(Int(fx) + 1), y1 = m(Int(fy) + 1)
+        let a = hash(x0, y0, seed), b = hash(x1, y0, seed), c = hash(x0, y1, seed), d = hash(x1, y1, seed)
+        return mixf(mixf(a, b, ux), mixf(c, d, ux), uy)
+    }
+    static func fbm(_ x: Float, _ y: Float, octaves: Int, period: Int = 4096, seed: Int = 0) -> Float {
+        var sum: Float = 0, amp: Float = 0.5, fx = x, fy = y, p = period
+        for o in 0..<octaves {
+            sum += amp * value(fx, fy, period: p, seed: seed + o * 17)
+            fx *= 2; fy *= 2; amp *= 0.5; p *= 2
+        }
+        return sum / (1 - amp * 2 + 0.0001) * 1.0
+    }
+}
+
+/// 粘土のかたまり1個
+nonisolated struct Blob: Sendable {
+    var isCone = false
+    var subtract = false
+    var mirror = false
+    var tag = 0
+    var k: Float = 0.1
+    var cx: Float = 0, cy: Float = 0, cz: Float = 0
+    var rx: Float = 1, ry: Float = 1, rz: Float = 1
+    // 回転(行ベクトル)
+    var m00: Float = 1, m01: Float = 0, m02: Float = 0
+    var m10: Float = 0, m11: Float = 1, m12: Float = 0
+    var m20: Float = 0, m21: Float = 0, m22: Float = 1
+    // 円錐用: 終点への相対ベクトル
+    var bx: Float = 0, by: Float = 0, bz: Float = 0, bb: Float = 1
+
+    /// 楕円体。rot は度(x, y, z)
+    static func ball(_ c: V3, _ r: V3, k: Float = 0.1, rot: V3 = V3(0, 0, 0), mirror: Bool = false,
+                     tag: Int = 0, cut: Bool = false) -> Blob {
+        var b = Blob()
+        b.cx = c.x; b.cy = c.y; b.cz = c.z
+        b.rx = r.x; b.ry = r.y; b.rz = r.z
+        b.k = k; b.mirror = mirror; b.tag = tag; b.subtract = cut
+        if rot.x != 0 || rot.y != 0 || rot.z != 0 {
+            let d = Float.pi / 180
+            let (sx, cx) = (sin(rot.x * d), cos(rot.x * d))
+            let (sy, cy) = (sin(rot.y * d), cos(rot.y * d))
+            let (sz, cz) = (sin(rot.z * d), cos(rot.z * d))
+            // R = Rz * Ry * Rx の転置
+            b.m00 = cz * cy; b.m01 = sz * cy; b.m02 = -sy
+            b.m10 = cz * sy * sx - sz * cx; b.m11 = sz * sy * sx + cz * cx; b.m12 = cy * sx
+            b.m20 = cz * sy * cx + sz * sx; b.m21 = sz * sy * cx - cz * sx; b.m22 = cy * cx
+        }
+        return b
+    }
+
+    /// 太さの変わる棒
+    static func bone(_ a: V3, _ e: V3, _ r1: Float, _ r2: Float, k: Float = 0.1, mirror: Bool = false,
+                     tag: Int = 0, cut: Bool = false) -> Blob {
+        var b = Blob()
+        b.isCone = true
+        b.cx = a.x; b.cy = a.y; b.cz = a.z
+        b.bx = e.x - a.x; b.by = e.y - a.y; b.bz = e.z - a.z
+        b.bb = max(1e-6, b.bx * b.bx + b.by * b.by + b.bz * b.bz)
+        b.rx = r1; b.ry = r2
+        b.k = k; b.mirror = mirror; b.tag = tag; b.subtract = cut
+        return b
+    }
+
+    @inline(__always)
+    func distance(_ x0: Float, _ y0: Float, _ z0: Float) -> Float {
+        let px = (mirror && x0 < 0 ? -x0 : x0) - cx, py = y0 - cy, pz = z0 - cz
+        if isCone {
+            var h = (px * bx + py * by + pz * bz) / bb
+            h = h < 0 ? 0 : (h > 1 ? 1 : h)
+            let qx = px - bx * h, qy = py - by * h, qz = pz - bz * h
+            return (qx * qx + qy * qy + qz * qz).squareRoot() - (rx + (ry - rx) * h)
+        }
+        let qx = (m00 * px + m01 * py + m02 * pz) / rx
+        let qy = (m10 * px + m11 * py + m12 * pz) / ry
+        let qz = (m20 * px + m21 * py + m22 * pz) / rz
+        let k0 = (qx * qx + qy * qy + qz * qz).squareRoot()
+        if k0 < 1e-5 { return -min(rx, min(ry, rz)) }
+        let gx = qx / rx, gy = qy / ry, gz = qz / rz
+        let k1 = (gx * gx + gy * gy + gz * gz).squareRoot()
+        return k0 * (k0 - 1) / k1
+    }
+}
+
+nonisolated struct MeshData: Sendable {
+    var pos: [Float] = []
+    var nrm: [Float] = []
+    var uv: [Float] = []
+    var col: [Float] = []       // リニアRGBA
+    var idx: [UInt32] = []
+    var tags: [Int] = []
+
+    var count: Int { pos.count / 3 }
+    func p(_ i: Int) -> V3 { V3(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]) }
+    func n(_ i: Int) -> V3 { V3(nrm[i * 3], nrm[i * 3 + 1], nrm[i * 3 + 2]) }
+
+    @discardableResult
+    mutating func add(_ p: V3, _ n: V3, _ u: Float = 0, _ v: Float = 0) -> UInt32 {
+        pos.append(p.x); pos.append(p.y); pos.append(p.z)
+        nrm.append(n.x); nrm.append(n.y); nrm.append(n.z)
+        uv.append(u); uv.append(v)
+        return UInt32(count - 1)
+    }
+    mutating func quad(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32) {
+        idx.append(contentsOf: [a, b, c, a, c, d])
+    }
+    mutating func append(_ o: MeshData) {
+        let base = UInt32(count)
+        pos += o.pos; nrm += o.nrm; uv += o.uv; col += o.col
+        idx += o.idx.map { $0 + base }
+    }
+}
+
+nonisolated struct Clay: Sendable {
+    var blobs: [Blob]
+    init(_ b: [Blob]) { blobs = b }
+
+    func distance(_ x: Float, _ y: Float, _ z: Float) -> Float {
+        blobs.withUnsafeBufferPointer { Clay.eval($0, x, y, z) }
+    }
+    func distance(_ p: V3) -> Float { distance(p.x, p.y, p.z) }
+
+    @inline(__always)
+    static func eval(_ b: UnsafeBufferPointer<Blob>, _ x: Float, _ y: Float, _ z: Float) -> Float {
+        var d: Float = 1e3
+        var i = 0
+        let n = b.count
+        while i < n {
+            let e = b[i].distance(x, y, z)
+            let k = b[i].k
+            if b[i].subtract {
+                let a = -e
+                let h = k - (d > a ? d - a : a - d)
+                d = (d > a ? d : a) + (h > 0 ? h * h / (4 * k) : 0)
+            } else {
+                let h = k - (d > e ? d - e : e - d)
+                d = (d < e ? d : e) - (h > 0 ? h * h / (4 * k) : 0)
+            }
+            i += 1
+        }
+        return d
+    }
+
+    func normal(_ p: V3, _ e: Float = 0.01) -> V3 {
+        let a = distance(p.x + e, p.y - e, p.z - e)
+        let b = distance(p.x - e, p.y - e, p.z + e)
+        let c = distance(p.x - e, p.y + e, p.z - e)
+        let d = distance(p.x + e, p.y + e, p.z + e)
+        return vnorm(V3(a - b - c + d, -a - b + c + d, -a + b - c + d))
+    }
+
+    func nearestTag(_ p: V3) -> Int {
+        var best: Float = 1e9, t = 0
+        for b in blobs where !b.subtract {
+            let d = b.distance(p.x, p.y, p.z)
+            if d < best { best = d; t = b.tag }
+        }
+        return t
+    }
+
+    /// 点を表面に吸着させる
+    func snap(_ q: V3, lift: Float = 0) -> V3 {
+        var p = q
+        for _ in 0..<4 { p -= normal(p) * distance(p) }
+        return p + normal(p) * lift
+    }
+
+    /// Surface Nets 法でポリゴン化
+    func mesh(min lo: V3, max hi: V3, cell: Float) -> MeshData {
+        let nx = Int((hi.x - lo.x) / cell) + 2, ny = Int((hi.y - lo.y) / cell) + 2, nz = Int((hi.z - lo.z) / cell) + 2
+        var g = [Float](repeating: 1, count: nx * ny * nz)
+        let block = 5
+        let half = Float(block) * cell * 0.5
+        let reach = half * 1.7320508 * 1.5 + cell
+        blobs.withUnsafeBufferPointer { b in
+            g.withUnsafeMutableBufferPointer { gp in
+                var bz = 0
+                while bz < nz {
+                    var by = 0
+                    while by < ny {
+                        var bx = 0
+                        while bx < nx {
+                            let c = Clay.eval(b, lo.x + Float(bx) * cell + half, lo.y + Float(by) * cell + half, lo.z + Float(bz) * cell + half)
+                            let far = c > reach || c < -reach
+                            var z = bz
+                            while z < bz + block && z < nz {
+                                var y = by
+                                while y < by + block && y < ny {
+                                    var x = bx
+                                    var i = x + nx * (y + ny * z)
+                                    while x < bx + block && x < nx {
+                                        gp[i] = far ? c : Clay.eval(b, lo.x + Float(x) * cell, lo.y + Float(y) * cell, lo.z + Float(z) * cell)
+                                        x += 1; i += 1
+                                    }
+                                    y += 1
+                                }
+                                z += 1
+                            }
+                            bx += block
+                        }
+                        by += block
+                    }
+                    bz += block
+                }
+            }
+        }
+        var out = MeshData()
+        var vid = [Int32](repeating: -1, count: nx * ny * nz)
+        let sy = nx, sz = nx * ny
+        let corner = [0, 1, sy, sy + 1, sz, sz + 1, sz + sy, sz + sy + 1]
+        let edges: [(Int, Int)] = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
+        for z in 0..<(nz - 1) {
+            for y in 0..<(ny - 1) {
+                var i = nx * (y + ny * z)
+                for x in 0..<(nx - 1) {
+                    defer { i += 1 }
+                    let first = g[i] < 0
+                    if (g[i + 1] < 0) == first && (g[i + sy] < 0) == first && (g[i + sy + 1] < 0) == first
+                        && (g[i + sz] < 0) == first && (g[i + sz + 1] < 0) == first
+                        && (g[i + sz + sy] < 0) == first && (g[i + sz + sy + 1] < 0) == first { continue }
+                    var sx: Float = 0, sY: Float = 0, sZ: Float = 0, cnt: Float = 0
+                    for (a, b) in edges {
+                        let da = g[i + corner[a]], db = g[i + corner[b]]
+                        if (da < 0) == (db < 0) { continue }
+                        let t = da / (da - db)
+                        let ax = Float(a & 1), ay = Float((a >> 1) & 1), az = Float(a >> 2)
+                        let bx = Float(b & 1), by = Float((b >> 1) & 1), bz = Float(b >> 2)
+                        sx += ax + (bx - ax) * t; sY += ay + (by - ay) * t; sZ += az + (bz - az) * t
+                        cnt += 1
+                    }
+                    var p = V3(lo.x + (Float(x) + sx / cnt) * cell, lo.y + (Float(y) + sY / cnt) * cell, lo.z + (Float(z) + sZ / cnt) * cell)
+                    let n0 = normal(p, cell * 0.5)
+                    let d = distance(p)
+                    p -= n0 * max(-cell * 0.5, min(cell * 0.5, d))
+                    vid[i] = Int32(out.add(p, n0))
+                }
+            }
+        }
+        for z in 1..<(nz - 1) {
+            for y in 1..<(ny - 1) {
+                for x in 1..<(nx - 1) {
+                    let i = x + nx * (y + ny * z)
+                    let inside = g[i] < 0
+                    if inside != (g[i + 1] < 0) {
+                        face(&out, vid[i], vid[i - sy], vid[i - sy - sz], vid[i - sz], flip: inside)
+                    }
+                    if inside != (g[i + sy] < 0) {
+                        face(&out, vid[i], vid[i - sz], vid[i - sz - 1], vid[i - 1], flip: inside)
+                    }
+                    if inside != (g[i + sz] < 0) {
+                        face(&out, vid[i], vid[i - 1], vid[i - 1 - sy], vid[i - sy], flip: inside)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private func face(_ m: inout MeshData, _ a: Int32, _ b: Int32, _ c: Int32, _ d: Int32, flip: Bool) {
+        guard a >= 0, b >= 0, c >= 0, d >= 0 else { return }
+        let q = [UInt32(a), UInt32(b), UInt32(c), UInt32(d)]
+        // 表裏は法線と突き合わせて決める
+        let fa = m.p(Int(a)), fb = m.p(Int(b)), fc = m.p(Int(c))
+        let gn = vcross(fb - fa, fc - fa)
+        if vdot(gn, m.n(Int(a)) + m.n(Int(c))) >= 0 { m.quad(q[0], q[1], q[2], q[3]) } else { m.quad(q[0], q[3], q[2], q[1]) }
+    }
+}
+
+nonisolated enum Shape {
+    /// 点列に沿ったチューブ
+    static func tube(_ pts: [V3], radius: (Float) -> Float, sides: Int = 8) -> MeshData {
+        var m = MeshData()
+        guard pts.count > 1 else { return m }
+        var side = vnorm(vcross(vnorm(pts[1] - pts[0]), abs(vnorm(pts[1] - pts[0]).y) > 0.9 ? V3(1, 0, 0) : V3(0, 1, 0)))
+        for (i, p) in pts.enumerated() {
+            let dir = vnorm(pts[min(i + 1, pts.count - 1)] - pts[max(i - 1, 0)])
+            side = vnorm(side - dir * vdot(side, dir))
+            let up = vcross(dir, side)
+            let t = Float(i) / Float(pts.count - 1)
+            let r = radius(t)
+            for s in 0...sides {
+                let a = Float(s) / Float(sides) * 2 * .pi
+                let n = side * cos(a) + up * sin(a)
+                m.add(p + n * r, n, Float(s) / Float(sides), t)
+            }
+        }
+        let w = UInt32(sides + 1)
+        for i in 0..<UInt32(pts.count - 1) {
+            for s in 0..<UInt32(sides) { m.quad(i * w + s, i * w + s + 1, (i + 1) * w + s + 1, (i + 1) * w + s) }
+        }
+        return m
+    }
+
+    /// 回転体(下から上への断面)
+    static func lathe(_ prof: [(r: Float, y: Float)], sides: Int = 24) -> MeshData {
+        var m = MeshData()
+        for (i, q) in prof.enumerated() {
+            let a = prof[max(0, i - 1)], b = prof[min(prof.count - 1, i + 1)]
+            let nr = b.y - a.y, ny = -(b.r - a.r)
+            for s in 0...sides {
+                let t = Float(s) / Float(sides) * 2 * .pi
+                m.add(V3(cos(t) * q.r, q.y, sin(t) * q.r), vnorm(V3(cos(t) * nr, ny, sin(t) * nr)), Float(s) / Float(sides), Float(i) / Float(prof.count - 1))
+            }
+        }
+        let w = UInt32(sides + 1)
+        for i in 0..<UInt32(prof.count - 1) {
+            for s in 0..<UInt32(sides) { m.quad(i * w + s, (i + 1) * w + s, (i + 1) * w + s + 1, i * w + s + 1) }
+        }
+        return m
+    }
+
+    /// 高さ関数による格子面
+    static func sheet(nx: Int, nz: Int, uvScale: Float = 1, _ f: (Float, Float) -> V3) -> MeshData {
+        var m = MeshData()
+        let e: Float = 0.002
+        for j in 0...nz {
+            for i in 0...nx {
+                let u = Float(i) / Float(nx), v = Float(j) / Float(nz)
+                let p = f(u, v)
+                let n = vnorm(vcross(f(u, v + e) - f(u, v - e), f(u + e, v) - f(u - e, v)))
+                m.add(p, n, u * uvScale, v * uvScale)
+            }
+        }
+        let w = UInt32(nx + 1)
+        for j in 0..<UInt32(nz) { for i in 0..<UInt32(nx) { m.quad(j * w + i, (j + 1) * w + i, (j + 1) * w + i + 1, j * w + i + 1) } }
+        return m
+    }
+
+    /// 前方(+z)から見た平面投影UVを持つ球(眼球用)
+    static func eyeball(_ seg: Int = 18) -> MeshData {
+        var m = MeshData()
+        for j in 0...seg {
+            let a = Float(j) / Float(seg) * .pi
+            for i in 0...(seg * 2) {
+                let b = Float(i) / Float(seg * 2) * 2 * .pi
+                let n = V3(sin(a) * cos(b), sin(a) * sin(b), cos(a))
+                let r = min(1, a / (.pi / 2)) * 0.5
+                m.add(n, n, 0.5 + cos(b) * r, 0.5 - sin(b) * r)
+            }
+        }
+        let w = UInt32(seg * 2 + 1)
+        for j in 0..<UInt32(seg) { for i in 0..<UInt32(seg * 2) { m.quad(j * w + i, (j + 1) * w + i, (j + 1) * w + i + 1, j * w + i + 1) } }
+        return m
+    }
+
+    /// 上半球の殻(まぶた用)
+    static func dome(_ seg: Int = 12) -> MeshData {
+        var m = MeshData()
+        for j in 0...(seg / 2) {
+            let a = Float(j) / Float(seg / 2) * .pi / 2
+            for i in 0...(seg * 2) {
+                let b = Float(i) / Float(seg * 2) * 2 * .pi
+                let n = V3(sin(a) * cos(b), cos(a), sin(a) * sin(b))
+                m.add(n, n, Float(i) / Float(seg * 2), Float(j) / Float(seg))
+            }
+        }
+        let w = UInt32(seg * 2 + 1)
+        for j in 0..<UInt32(seg / 2) { for i in 0..<UInt32(seg * 2) { m.quad(j * w + i, j * w + i + 1, (j + 1) * w + i + 1, (j + 1) * w + i) } }
+        return m
+    }
+}
+
+// MARK: - 5. 動物たち
+
+nonisolated enum Animal: Int, Codable, CaseIterable, Sendable, Identifiable {
+    case bear = 0, fox, wolf, tiger, panda, rabbit, lion, panther
+    var id: Int { rawValue }
+    var emoji: String { ["🐻", "🦊", "🐺", "🐯", "🐼", "🐰", "🦁", "🐈‍⬛"][rawValue] }
+    var species: String { ["クマ", "キツネ", "オオカミ", "トラ", "パンダ", "ウサギ", "ライオン", "クロヒョウ"][rawValue] }
+    var nickname: String { ["バロン", "ルナール", "グレイ", "タイガ", "リンリン", "ミミ", "レオ", "ノワール"][rawValue] }
+    var tagline: String {
+        ["動じない重鎮。良い手だけを待つ", "口八丁の勝負師。ブラフの名手", "冷静な一匹狼。隙を逃さない",
+         "攻めて攻めて攻め抜く猛者", "のんびり屋。つい勝負を見届けがち", "臆病に見えて、ここぞで跳ねる",
+         "王者の風格。大きく賭ける", "闇に潜む読みの達人"][rawValue]
+    }
+    var person: Personality {
+        switch self {
+        case .bear: return Personality(tight: 0.75, aggression: 0.40, bluff: 0.04)
+        case .fox: return Personality(tight: 0.35, aggression: 0.65, bluff: 0.32)
+        case .wolf: return Personality(tight: 0.60, aggression: 0.60, bluff: 0.12)
+        case .tiger: return Personality(tight: 0.35, aggression: 0.90, bluff: 0.20)
+        case .panda: return Personality(tight: 0.10, aggression: 0.20, bluff: 0.04)
+        case .rabbit: return Personality(tight: 0.70, aggression: 0.55, bluff: 0.14)
+        case .lion: return Personality(tight: 0.40, aggression: 0.80, bluff: 0.16)
+        case .panther: return Personality(tight: 0.55, aggression: 0.70, bluff: 0.18)
+        }
+    }
+}
+
+/// 頭部の設計図。単位は「頭の半径 ≒ 1」。+z が顔の正面。
+nonisolated struct HeadDesign: Sendable {
+    var blobs: [Blob] = []
+    var eye = V3(0.36, 0.12, 0.80)
+    var eyeR: Float = 0.15
+    var eyeTurn: Float = 14          // 外向き角度
+    var iris = V3(0.45, 0.25, 0.08)
+    var slitPupil = false
+    var pupil: Float = 0.5
+    var nose = V3(0, -0.08, 1.5)
+    var noseSize = V3(0.17, 0.12, 0.12)
+    var noseColor = V3(0.03, 0.025, 0.025)
+    var mouth: [V3] = []             // 片側の口の線(中央→外)
+    var fur: Float = 0.12
+    var lo = V3(-1.45, -1.25, -1.4), hi = V3(1.45, 1.75, 1.75)
+    var lidColor = V3(0.2, 0.12, 0.06)
+    var bigEar = false
+    var headScale: Float = 1
+    var pawColor = V3(0.2, 0.1, 0.05)
+}
+
+nonisolated enum Zoo {
+    static func rgb(_ hex: Int) -> V3 {
+        V3(Float((hex >> 16) & 255) / 255, Float((hex >> 8) & 255) / 255, Float(hex & 255) / 255)
+    }
+    static func linear(_ c: V3) -> V3 {
+        func f(_ x: Float) -> Float { x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4) }
+        return V3(f(c.x), f(c.y), f(c.z))
+    }
+
+    // tag: 0=体毛 1=耳の内側 2=マズル 3=たてがみ
+    static func head(_ a: Animal) -> HeadDesign {
+        var h = HeadDesign()
+        func ball(_ c: V3, _ r: V3, _ k: Float, rot: V3 = V3(0, 0, 0), m: Bool = false, tag: Int = 0, cut: Bool = false) {
+            h.blobs.append(.ball(c, r, k: k, rot: rot, mirror: m, tag: tag, cut: cut))
+        }
+        func bone(_ p: V3, _ q: V3, _ r1: Float, _ r2: Float, _ k: Float, m: Bool = false, tag: Int = 0, cut: Bool = false) {
+            h.blobs.append(.bone(p, q, r1, r2, k: k, mirror: m, tag: tag, cut: cut))
+        }
+        switch a {
+        case .bear, .panda:
+            let panda = a == .panda
+            ball(v3(0, 0.12, -0.12), v3(0.98, 0.88, 0.92), 0.1)
+            ball(v3(0.52, -0.22, 0.22), v3(0.50, 0.50, 0.50), 0.35, m: true)
+            ball(v3(0, 0.34, 0.50), v3(0.52, 0.34, 0.42), 0.35)
+            bone(v3(0, -0.10, 0.62), v3(0, -0.22, panda ? 1.02 : 1.14), 0.40, 0.29, 0.28, tag: 2)
+            ball(v3(0.13, -0.30, panda ? 1.10 : 1.22), v3(0.19, 0.17, 0.18), 0.12, m: true, tag: 2)
+            ball(v3(0, -0.50, 0.86), v3(0.24, 0.13, 0.32), 0.16, tag: 2)
+            ball(v3(0.36, 0.33, 0.70), v3(0.24, 0.10, 0.14), 0.18, rot: v3(0, 20, -12), m: true)
+            ball(v3(0.78, 0.86, -0.18), v3(0.34, 0.34, 0.18), 0.10, rot: v3(0, 18, -20), m: true)
+            ball(v3(0.80, 0.86, 0.04), v3(0.21, 0.21, 0.13), 0.06, rot: v3(0, 18, -20), m: true, tag: 1, cut: true)
+            h.eye = v3(0.35, 0.12, 0.82); h.eyeR = 0.118
+            h.nose = v3(0, -0.10, panda ? 1.27 : 1.40); h.noseSize = v3(0.17, 0.12, 0.11)
+            h.mouth = [v3(0, -0.22, 1.42), v3(0, -0.40, 1.36), v3(0.10, -0.46, 1.28), v3(0.24, -0.44, 1.12), v3(0.34, -0.36, 0.95)]
+            h.fur = panda ? 0.15 : 0.16
+            h.iris = panda ? v3(0.16, 0.09, 0.05) : v3(0.42, 0.22, 0.08)
+            h.pupil = 0.55
+            h.headScale = 1.06
+            h.lidColor = panda ? rgb(0x0E0D0E) : rgb(0x24140B)
+            h.pawColor = panda ? rgb(0x141213) : rgb(0x3E2415)
+        case .fox, .wolf:
+            let fox = a == .fox
+            ball(v3(0, 0.10, -0.12), v3(0.84, 0.76, 0.88), 0.1)
+            ball(v3(0.52, -0.20, 0.10), v3(0.48, 0.42, 0.46), 0.32, rot: v3(0, 0, 18), m: true)
+            ball(v3(0.86, -0.36, -0.12), v3(0.32, 0.15, 0.22), 0.25, rot: v3(0, 20, -32), m: true)
+            ball(v3(0, 0.26, 0.48), v3(0.46, 0.28, 0.40), 0.3)
+            if fox {
+                bone(v3(0, -0.02, 0.60), v3(0, -0.22, 1.50), 0.32, 0.125, 0.26, tag: 2)
+                bone(v3(0, -0.30, 0.62), v3(0, -0.36, 1.30), 0.17, 0.08, 0.14, tag: 2)
+                h.nose = v3(0, -0.15, 1.64); h.noseSize = v3(0.105, 0.085, 0.09)
+                h.mouth = [v3(0, -0.24, 1.60), v3(0, -0.32, 1.52), v3(0.08, -0.33, 1.35), v3(0.18, -0.33, 1.05), v3(0.32, -0.27, 0.78)]
+                h.iris = v3(0.86, 0.50, 0.08)
+            } else {
+                bone(v3(0, 0.0, 0.62), v3(0, -0.16, 1.42), 0.36, 0.20, 0.26, tag: 2)
+                bone(v3(0, -0.32, 0.62), v3(0, -0.38, 1.24), 0.20, 0.12, 0.14, tag: 2)
+                ball(v3(0.09, -0.22, 1.42), v3(0.13, 0.12, 0.14), 0.10, m: true, tag: 2)
+                h.nose = v3(0, -0.06, 1.60); h.noseSize = v3(0.135, 0.105, 0.10)
+                h.mouth = [v3(0, -0.18, 1.58), v3(0, -0.31, 1.52), v3(0.10, -0.33, 1.36), v3(0.22, -0.33, 1.06), v3(0.36, -0.25, 0.78)]
+                h.iris = v3(0.90, 0.62, 0.16)
+            }
+            ball(v3(0.32, 0.29, 0.66), v3(0.24, 0.08, 0.14), 0.16, rot: v3(0, 24, 16), m: true)
+            // 耳
+            let tip = fox ? v3(0.66, 1.48, -0.16) : v3(0.58, 1.34, -0.14)
+            bone(v3(0.50, 0.62, -0.14), tip, 0.31, 0.035, 0.14, m: true)
+            bone(v3(0.52, 0.66, 0.12), mixv(v3(0.52, 0.66, 0.12), tip + v3(0, 0, 0.16), 0.80), 0.19, 0.03, 0.05, m: true, tag: 1, cut: true)
+            h.eye = v3(0.33, 0.11, 0.76); h.eyeR = 0.118; h.eyeTurn = 22
+            h.slitPupil = fox; h.pupil = 0.38
+            h.fur = fox ? 0.15 : 0.19
+            h.lidColor = fox ? rgb(0x241009) : rgb(0x1C1B1C)
+            h.pawColor = fox ? rgb(0x1E1210) : rgb(0x6B6864)
+        case .tiger, .lion, .panther:
+            let dark = a == .panther, lion = a == .lion
+            ball(v3(0, 0.12, -0.12), v3(0.92, 0.82, 0.88), 0.1)
+            ball(v3(0.50, -0.20, 0.24), v3(0.46, 0.44, 0.46), 0.32, m: true)
+            ball(v3(0, 0.28, 0.50), v3(0.44, 0.32, 0.40), 0.3)
+            bone(v3(0, 0.20, 0.78), v3(0, 0.02, 1.16), 0.23, 0.17, 0.22)
+            ball(v3(0, -0.18, 0.92), v3(0.34, 0.27, 0.36), 0.25, tag: 2)
+            ball(v3(0.17, -0.22, 1.14), v3(0.22, 0.19, 0.20), 0.09, m: true, tag: 2)
+            ball(v3(0, -0.50, 0.90), v3(0.21, 0.15, 0.24), 0.12, tag: 2)
+            ball(v3(0.35, 0.32, 0.70), v3(0.26, 0.09, 0.14), 0.16, rot: v3(0, 22, 14), m: true)
+            ball(v3(0.70, 0.84, -0.14), v3(0.28, 0.30, 0.15), 0.12, rot: v3(0, 16, -24), m: true)
+            ball(v3(0.72, 0.84, 0.03), v3(0.18, 0.20, 0.11), 0.05, rot: v3(0, 16, -24), m: true, tag: 1, cut: true)
+            if lion {
+                ball(v3(0, 0.30, -0.42), v3(1.22, 1.10, 0.62), 0.12, tag: 3)
+                ball(v3(0.88, -0.28, -0.22), v3(0.46, 0.80, 0.46), 0.25, rot: v3(0, 0, 14), m: true, tag: 3)
+                ball(v3(0, -0.92, 0.12), v3(0.66, 0.56, 0.50), 0.3, tag: 3)
+                ball(v3(0, 0.84, 0.06), v3(0.50, 0.30, 0.40), 0.22, tag: 3)
+                h.lo = v3(-1.7, -1.7, -1.35); h.hi = v3(1.7, 1.65, 1.6)
+            }
+            h.eye = v3(0.35, 0.11, 0.82); h.eyeR = 0.128; h.eyeTurn = 16
+            h.nose = v3(0, -0.03, 1.31); h.noseSize = v3(0.15, 0.095, 0.09)
+            h.noseColor = dark ? rgb(0x0C0A0B) : rgb(0x8A4A44)
+            h.mouth = [v3(0, -0.12, 1.36), v3(0, -0.27, 1.32), v3(0.12, -0.37, 1.28), v3(0.28, -0.36, 1.12), v3(0.40, -0.28, 0.95)]
+            h.iris = dark ? v3(0.72, 0.78, 0.16) : (lion ? v3(0.80, 0.52, 0.12) : v3(0.84, 0.60, 0.14))
+            h.pupil = 0.34
+            h.fur = dark ? 0.085 : 0.12
+            h.lidColor = rgb(0x120D0B)
+            h.pawColor = dark ? rgb(0x17161A) : (lion ? rgb(0xB9864B) : rgb(0xC8702A))
+        case .rabbit:
+            ball(v3(0, 0.05, -0.08), v3(0.80, 0.78, 0.86), 0.1)
+            ball(v3(0.40, -0.24, 0.34), v3(0.44, 0.42, 0.46), 0.3, m: true)
+            ball(v3(0, -0.10, 0.72), v3(0.34, 0.32, 0.34), 0.3, tag: 2)
+            ball(v3(0.13, -0.22, 0.98), v3(0.17, 0.15, 0.15), 0.10, m: true, tag: 2)
+            ball(v3(0, -0.44, 0.78), v3(0.18, 0.12, 0.20), 0.12, tag: 2)
+            ball(v3(0.42, 0.30, 0.56), v3(0.24, 0.10, 0.16), 0.18, rot: v3(0, 34, -8), m: true)
+            ball(v3(0.38, 1.36, -0.26), v3(0.23, 0.86, 0.13), 0.14, rot: v3(-6, 0, -9), m: true)
+            ball(v3(0.39, 1.38, -0.12), v3(0.135, 0.70, 0.09), 0.05, rot: v3(-6, 0, -9), m: true, tag: 1, cut: true)
+            h.eye = v3(0.45, 0.12, 0.66); h.eyeR = 0.155; h.eyeTurn = 34
+            h.nose = v3(0, -0.07, 1.09); h.noseSize = v3(0.09, 0.06, 0.06)
+            h.noseColor = rgb(0xC98C88)
+            h.mouth = [v3(0, -0.12, 1.12), v3(0, -0.28, 1.09), v3(0.09, -0.34, 1.05), v3(0.20, -0.32, 0.95)]
+            h.iris = v3(0.30, 0.13, 0.07); h.pupil = 0.62
+            h.fur = 0.13
+            h.hi = v3(1.45, 2.4, 1.45)
+            h.bigEar = true
+            h.headScale = 0.94
+            h.lidColor = rgb(0x4A372E)
+            h.pawColor = rgb(0xE4D9CC)
+        }
+        return h
+    }
+
+    /// 毛色(sRGB)。p は頭部座標
+    static func coat(_ a: Animal, _ p: V3, _ n: V3, _ tag: Int, _ h: HeadDesign) -> V3 {
+        let ax = abs(p.x)
+        let grain = Noise.value(p.x * 5 + 40, p.y * 5 + p.z * 4 + 40, seed: 3) - 0.5
+        let e = V3(ax, p.y, p.z) - h.eye
+        let eyeD = vlen(e)
+        var c: V3
+        switch a {
+        case .bear:
+            c = mixv(rgb(0x5A351D), rgb(0x3B2112), smooth(0.1, 0.9, p.y + grain))
+            let m = smooth(0.95, 1.15, p.z) * smooth(0.12, -0.05, p.y - 0.02)
+            c = mixv(c, rgb(0xA98258), m)
+            if tag == 1 { c = rgb(0x6B4A33) }
+        case .panda:
+            c = rgb(0xEDE8DE)
+            let patch = vlen(V3(e.x * 1.05 - e.y * 0.35 - 0.02, e.y * 0.85 + e.x * 0.45 + 0.05, e.z * 0.6))
+            c = mixv(rgb(0x100F11), c, smooth(0.24, 0.31, patch))
+            if ax > 0.42 { c = mixv(c, rgb(0x100F11), smooth(0.62, 0.72, p.y - (ax - 0.8) * 0.3)) }
+        case .fox:
+            c = mixv(rgb(0xC4561A), rgb(0x9C3E12), smooth(0.0, 0.9, p.y + grain * 0.6))
+            let white = smooth(0.06, -0.10, p.y + 0.20 - ax * 0.10 + grain * 0.06) * smooth(-0.6, 0.0, p.z)
+            c = mixv(c, rgb(0xF0E7DA), white)
+            let tear = smooth(0.13, 0.05, abs(ax - 0.25 + (1.0 - p.z) * 0.10)) * smooth(0.75, 0.95, p.z) * smooth(1.35, 1.0, p.z) * smooth(-0.16, -0.05, p.y)
+            c = mixv(c, rgb(0x3A1B10), tear * 0.6)
+            if p.y > 0.95 { c = mixv(c, rgb(0x17100F), smooth(0.98, 1.20, p.y)) }
+            if tag == 1 { c = rgb(0xE8D8C6) }
+        case .wolf:
+            c = mixv(rgb(0x7E7B78), rgb(0x3C3A3C), smooth(0.05, 0.75, p.y + grain * 0.7))
+            let white = smooth(0.08, -0.12, p.y + 0.16 - ax * 0.16 + grain * 0.10) * smooth(-0.7, -0.1, p.z)
+            c = mixv(c, rgb(0xDAD5CC), white)
+            let bridge = smooth(0.20, 0.08, ax) * smooth(0.6, 0.9, p.z) * smooth(-0.10, 0.02, p.y)
+            c = mixv(c, rgb(0x55504E), bridge * 0.7)
+            let browSpot = smooth(0.16, 0.08, vlen(e - V3(-0.02, 0.24, 0)))
+            c = mixv(c, rgb(0xCBC4B8), browSpot * 0.8)
+            if tag == 1 { c = rgb(0xB9AFA5) }
+        case .tiger:
+            c = mixv(rgb(0xD9782A), rgb(0xB85E1C), smooth(0.0, 0.9, p.y))
+            let white = max(smooth(0.02, -0.16, p.y + 0.16 - ax * 0.05) * smooth(0.1, 0.5, p.z),
+                            smooth(0.26, 0.14, vlen(V3(e.x, e.y - 0.17, e.z * 0.7))),
+                            smooth(0.75, 0.95, ax) * smooth(0.25, -0.05, p.y) * smooth(-0.2, 0.2, p.z))
+            c = mixv(c, rgb(0xF1EADF), white)
+            // 縞模様
+            let warp = Noise.value(p.x * 3 + 9, p.y * 3 + p.z * 2 + 9, seed: 8) * 0.9
+            var stripe: Float = 0
+            if p.y > 0.30 {     // 額
+                let w = abs(sin((p.y * 1.15 + ax * 0.55 + p.z * 0.25 + warp * 0.18) * 11))
+                stripe = smooth(0.62, 0.86, w) * smooth(0.30, 0.42, p.y) * smooth(0.02, 0.08, ax + (sin(p.y * 13) > 0 ? 0.1 : 0))
+            }
+            if ax > 0.52 {      // 頬
+                let w = abs(sin((p.y * 0.9 - ax * 0.8 + p.z * 0.4 + warp * 0.2) * 9))
+                stripe = max(stripe, smooth(0.66, 0.88, w) * smooth(0.52, 0.66, ax) * smooth(1.0, 0.75, p.z))
+            }
+            if p.z < -0.1 {
+                let w = abs(sin((p.y * 1.2 + p.z * 0.5 + warp * 0.25) * 8))
+                stripe = max(stripe, smooth(0.6, 0.85, w))
+            }
+            c = mixv(c, rgb(0x15100E), stripe * (tag == 2 && p.z > 0.95 ? 0 : 0.95))
+            if tag == 1 { c = rgb(0xE9DCCB) }
+        case .lion:
+            c = mixv(rgb(0xC9985C), rgb(0xA9763C), smooth(0.1, 0.8, p.y))
+            let pale = smooth(-0.02, -0.18, p.y + 0.02) * smooth(0.6, 0.9, p.z)
+            c = mixv(c, rgb(0xEFE0C6), pale)
+            if tag == 3 {
+                let far = smooth(0.75, 1.35, vlen(V3(p.x, p.y * 0.9, 0)))
+                c = mixv(rgb(0x8E5524), rgb(0x3A1D0D), clamp01(far + grain * 0.7))
+            }
+            if tag == 1 { c = rgb(0x8A6238) }
+        case .panther:
+            c = mixv(rgb(0x1D1B20), rgb(0x100F12), smooth(0.0, 0.8, p.y + grain))
+            let spot = Noise.value(p.x * 7 + 50, p.y * 7 + p.z * 5 + 50, seed: 21)
+            c = mixv(c, rgb(0x2A262B), smooth(0.62, 0.75, spot) * 0.7)
+            if tag == 1 { c = rgb(0x3A3234) }
+        case .rabbit:
+            c = mixv(rgb(0xE9E0D4), rgb(0xCDBCA8), smooth(0.2, 0.9, p.y + grain * 0.6))
+            c = mixv(c, rgb(0xF6F1E9), smooth(-0.05, -0.25, p.y) * smooth(0.0, 0.5, p.z))
+            if tag == 1 || (p.y > 0.85 && n.z > 0.75) { c = rgb(0xD9A79B) }
+            if p.y > 1.7 { c = mixv(c, rgb(0x8E7866), smooth(1.8, 2.15, p.y)) }
+        }
+        // 目のふち
+        if a != .panda { c = mixv(h.lidColor, c, smooth(h.eyeR * 1.05, h.eyeR * 1.45, eyeD)) }
+        // 個体差のような微妙なムラ
+        return c * (1 + grain * 0.18)
+    }
+
+    /// 毛の長さの倍率
+    static func furMask(_ a: Animal, _ p: V3, _ tag: Int, _ h: HeadDesign) -> Float {
+        let q = V3(abs(p.x), p.y, p.z)
+        var f = smooth(h.eyeR * 0.95, h.eyeR * 2.4, vlen(q - h.eye))
+        f *= smooth(h.noseSize.x * 1.0, h.noseSize.x * 3.6, vlen(q - h.nose))
+        if tag == 2 { f *= 0.55 }
+        if tag == 1 { f *= 0.5 }
+        if h.bigEar && p.y > 0.8 { f *= 0.4 }
+        if tag == 3 { f *= 2.7 }
+        else {
+            // 頬毛は長め
+            f *= 1 + 0.9 * smooth(0.55, 0.9, q.x) * smooth(0.2, -0.3, p.y)
+        }
+        return f
+    }
+
+    /// 毛の流れ(後ろ・下へ)
+    static func comb(_ a: Animal, _ p: V3, _ n: V3) -> V3 {
+        var d = vnorm(V3(p.x * 0.75, p.y * 0.35 - 0.38, -0.8))
+        if p.y > 0.9 { d = vnorm(V3(p.x * 0.3, 0.8, -0.3)) }
+        return d - n * vdot(d, n)
+    }
+}
+
+nonisolated struct FurMesh: Sendable {
+    var base: MeshData
+    var shells: [MeshData]
+}
+
+/// 1体分の造形データ(バックグラウンドで生成)
+nonisolated struct AnimalModel: Sendable {
+    var animal: Animal
+    var design: HeadDesign
+    var head: FurMesh
+    var mouth: MeshData
+    var nose: MeshData
+    var torso: MeshData
+    var sleeve: MeshData    // 右腕(+x)。左は反転して使う
+    var paw: FurMesh
+    var claws: MeshData
+    var bulk: Float
+
+    static let shellCount = 9
+
+    static func fur(_ src: MeshData, length: (V3, Int) -> Float, comb: (V3, V3) -> V3,
+                    color: (V3, V3, Int) -> V3, tile: Float, clay: Clay, shells n: Int) -> FurMesh {
+        // 主軸ごとにUVを割り当て(境目では頂点を複製)
+        var m = MeshData()
+        var map: [Int: UInt32] = [:]
+        var lens: [Float] = [], combs: [V3] = [], cols: [V3] = []
+        m.idx.reserveCapacity(src.idx.count)
+        for t in stride(from: 0, to: src.idx.count, by: 3) {
+            let ia = Int(src.idx[t]), ib = Int(src.idx[t + 1]), ic = Int(src.idx[t + 2])
+            let nn = src.n(ia) + src.n(ib) + src.n(ic)
+            let ux = abs(nn.x), uy = abs(nn.y), uz = abs(nn.z)
+            let axis = ux > uy && ux > uz ? 0 : (uy > uz ? 1 : 2)
+            for i in [ia, ib, ic] {
+                let key = i * 3 + axis
+                if let j = map[key] { m.idx.append(j); continue }
+                let p = src.p(i), nr = src.n(i)
+                let u = axis == 0 ? p.z : p.x, v = axis == 1 ? p.z : p.y
+                let j = m.add(p, nr, u / tile, v / tile)
+                map[key] = j
+                m.idx.append(j)
+                let tag = clay.nearestTag(p)
+                lens.append(length(p, tag))
+                combs.append(comb(p, nr))
+                cols.append(Zoo.linear(color(p, nr, tag)))
+            }
+        }
+        func painted(_ gain: Float) -> [Float] {
+            var c: [Float] = []
+            c.reserveCapacity(cols.count * 4)
+            for k in cols { c.append(min(1, k.x * gain)); c.append(min(1, k.y * gain)); c.append(min(1, k.z * gain)); c.append(1) }
+            return c
+        }
+        var shells: [MeshData] = []
+        // 毛がほとんどない三角形は省いて描画負荷を減らす
+        var furry: [UInt32] = []
+        for t in stride(from: 0, to: m.idx.count, by: 3) {
+            let a = m.idx[t], b = m.idx[t + 1], c = m.idx[t + 2]
+            if max(lens[Int(a)], lens[Int(b)], lens[Int(c)]) > 0.012 { furry += [a, b, c] }
+        }
+        for s in 1...max(1, n) {
+            let t = Float(s) / Float(n)
+            var sh = MeshData()
+            sh.pos.reserveCapacity(m.pos.count)
+            for i in 0..<m.count {
+                let nr = m.n(i)
+                let p = m.p(i) + nr * (lens[i] * t) + combs[i] * (lens[i] * t * t * 0.85)
+                sh.pos.append(p.x); sh.pos.append(p.y); sh.pos.append(p.z)
+            }
+            sh.nrm = m.nrm; sh.uv = m.uv
+            sh.col = painted(0.62 + 0.62 * t)
+            sh.idx = furry
+            shells.append(sh)
+        }
+        m.col = painted(0.55)
+        return FurMesh(base: m, shells: shells)
+    }
+
+    static func make(_ a: Animal, detail: Float = 1) -> AnimalModel {
+        let d = Zoo.head(a)
+        let clay = Clay(d.blobs)
+        let raw = clay.mesh(min: d.lo, max: d.hi, cell: 0.062 / detail)
+        let head = fur(raw, length: { p, t in d.fur * Zoo.furMask(a, p, t, d) },
+                       comb: { p, n in Zoo.comb(a, p, n) },
+                       color: { p, n, t in Zoo.coat(a, p, n, t, d) }, tile: 0.95, clay: clay, shells: shellCount)
+
+        // 口の線
+        var mouth = MeshData()
+        for side in [Float(1), Float(-1)] {
+            var line: [V3] = []
+            for i in 0..<(d.mouth.count - 1) {
+                for s in 0..<5 {
+                    let q = mixv(d.mouth[i], d.mouth[i + 1], Float(s) / 5)
+                    let sp = clay.snap(q, lift: 0.002)
+                    line.append(V3(sp.x * side, sp.y, sp.z))
+                }
+            }
+            mouth.append(Shape.tube(line, radius: { 0.020 * (1 - $0 * 0.75) }, sides: 6))
+        }
+
+        // 鼻
+        let ns = d.noseSize
+        let noseClay = Clay([
+            .ball(v3(0, 0.02, 0), v3(1, 0.62, 0.7), k: 0.3),
+            .ball(v3(0, -0.45, 0.05), v3(0.42, 0.6, 0.55), k: 0.4),
+            .ball(v3(0.62, -0.12, 0.0), v3(0.42, 0.42, 0.55), k: 0.3, mirror: true),
+            .ball(v3(0.48, -0.16, 0.62), v3(0.17, 0.12, 0.3), k: 0.12, rot: v3(0, 0, 25), mirror: true, cut: true)
+        ])
+        var nose = noseClay.mesh(min: v3(-1.25, -1.25, -0.9), max: v3(1.25, 0.9, 0.95), cell: 0.13)
+        for i in 0..<nose.count {
+            nose.pos[i * 3] = nose.pos[i * 3] * ns.x + d.nose.x
+            nose.pos[i * 3 + 1] = nose.pos[i * 3 + 1] * ns.y + d.nose.y
+            nose.pos[i * 3 + 2] = nose.pos[i * 3 + 2] * ns.z + d.nose.z
+            let n = vnorm(nose.n(i) / ns)
+            nose.nrm[i * 3] = n.x; nose.nrm[i * 3 + 1] = n.y; nose.nrm[i * 3 + 2] = n.z
+        }
+
+        // 胴体(単位: メートル, 椅子に座った上半身)
+        let b: Float = [1.16, 0.90, 1.02, 1.12, 1.14, 0.84, 1.12, 0.98][a.rawValue]
+        let body = Clay([
+            .ball(v3(0, -0.12, -0.10), v3(0.205 * b, 0.30, 0.150 * b), k: 0.1),
+            .ball(v3(0, 0.08, -0.10), v3(0.200 * b, 0.155, 0.130 * b), k: 0.12),
+            .ball(v3(0.165 * b, 0.115, -0.105), v3(0.085, 0.075, 0.085), k: 0.10, mirror: true),
+            .bone(v3(0, 0.12, -0.11), v3(0, 0.27, -0.085), 0.115 * b, 0.075 * b, k: 0.09)
+        ])
+        var torso = body.mesh(min: v3(-0.36, -0.46, -0.36), max: v3(0.36, 0.32, 0.16), cell: 0.021)
+        for i in 0..<torso.count {
+            // 前面 = テクスチャの左半分 / 背面 = 右半分(無地)
+            let p = torso.p(i), n = torso.n(i)
+            let u = clamp01((p.x / b + 0.30) / 0.60)
+            torso.uv[i * 2] = n.z > -0.15 ? u * 0.5 : 0.5 + u * 0.5
+            torso.uv[i * 2 + 1] = clamp01((0.30 - p.y) / 0.60)
+        }
+
+        // 腕
+        let shoulder = v3(0.185 * b, 0.10, -0.10), elbow = v3(0.285 * b, 0.015, 0.02), wrist = v3(0.150, 0.035, 0.185)
+        let arm = Clay([
+            .ball(shoulder, v3(0.078, 0.078, 0.078), k: 0.05),
+            .bone(shoulder, elbow, 0.066, 0.054, k: 0.05),
+            .bone(elbow, wrist, 0.054, 0.041, k: 0.05),
+            .ball(v3(0.262 * b, 0.05, -0.02), v3(0.05, 0.016, 0.03), k: 0.04, rot: v3(0, 30, 40)),
+            .ball(mixv(elbow, wrist, 0.45) + v3(0, 0.02, 0), v3(0.042, 0.03, 0.016), k: 0.03)
+        ])
+        let sleeve = arm.mesh(min: v3(0.04, -0.09, -0.22), max: v3(0.42, 0.22, 0.26), cell: 0.0155)
+
+        let pawClay = Clay([
+            .bone(wrist - v3(-0.012, 0, 0.03), wrist + v3(-0.012, -0.006, 0.05), 0.034, 0.041, k: 0.03),
+            .ball(wrist + v3(-0.016, -0.010, 0.075), v3(0.048, 0.026, 0.046), k: 0.03, rot: v3(0, -14, 0)),
+            .bone(wrist + v3(0.014, -0.012, 0.100), wrist + v3(0.013, -0.022, 0.128), 0.0165, 0.0145, k: 0.010),
+            .bone(wrist + v3(-0.012, -0.010, 0.108), wrist + v3(-0.017, -0.021, 0.138), 0.0170, 0.0150, k: 0.010),
+            .bone(wrist + v3(-0.038, -0.010, 0.104), wrist + v3(-0.046, -0.021, 0.131), 0.0165, 0.0145, k: 0.010),
+            .bone(wrist + v3(-0.056, -0.014, 0.078), wrist + v3(-0.071, -0.023, 0.096), 0.0150, 0.0130, k: 0.010)
+        ])
+        let pawRaw = pawClay.mesh(min: v3(0.03, -0.04, 0.10), max: v3(0.23, 0.11, 0.36), cell: 0.0088)
+        let pc = d.pawColor
+        let paw = fur(pawRaw, length: { _, _ in 0.011 }, comb: { _, n in let k = V3(0, -0.2, 1); return k - n * vdot(k, n) },
+                      color: { p, _, _ in pc * (0.9 + 0.25 * Noise.value(p.x * 60, p.z * 60 + p.y * 40, seed: 5)) },
+                      tile: 0.13, clay: pawClay, shells: 5)
+        var claws = MeshData()
+        for (r, t) in [(v3(0.013, -0.024, 0.138), v3(0.013, -0.031, 0.155)), (v3(-0.018, -0.023, 0.148), v3(-0.020, -0.031, 0.166)),
+                       (v3(-0.048, -0.023, 0.141), v3(-0.052, -0.031, 0.158)), (v3(-0.076, -0.024, 0.103), v3(-0.085, -0.031, 0.114))] {
+            claws.append(Shape.tube([wrist + r, wrist + mixv(r, t, 0.5) + v3(0, 0.002, 0), wrist + t], radius: { 0.0055 * (1.02 - $0) }, sides: 6))
+        }
+        return AnimalModel(animal: a, design: d, head: head, mouth: mouth, nose: nose, torso: torso,
+                           sleeve: sleeve, paw: paw, claws: claws, bulk: b)
+    }
+}
+
+// MARK: - 6. 質感(テクスチャもすべてコードで生成)
+
+nonisolated struct PixelMap: Sendable {
+    let w: Int, h: Int
+    var px: [UInt8]
+
+    init(_ w: Int, _ h: Int, _ f: (Int, Int) -> (Float, Float, Float, Float)) {
+        self.w = w; self.h = h
+        px = [UInt8](repeating: 255, count: w * h * 4)
+        px.withUnsafeMutableBufferPointer { p in
+            var i = 0
+            for y in 0..<h {
+                for x in 0..<w {
+                    let c = f(x, y)
+                    let a = clamp01(c.3)
+                    p[i] = UInt8(clamp01(c.0) * a * 255); p[i + 1] = UInt8(clamp01(c.1) * a * 255)
+                    p[i + 2] = UInt8(clamp01(c.2) * a * 255); p[i + 3] = UInt8(a * 255)
+                    i += 4
+                }
+            }
+        }
+    }
+
+    static func color(_ w: Int, _ h: Int, _ f: (Int, Int) -> V3) -> PixelMap {
+        PixelMap(w, h) { let c = f($0, $1); return (c.x, c.y, c.z, 1) }
+    }
+
+    /// 高さ → 法線マップ(タイル可)
+    static func bump(_ w: Int, _ h: Int, strength: Float, _ height: (Int, Int) -> Float) -> PixelMap {
+        var g = [Float](repeating: 0, count: w * h)
+        for y in 0..<h { for x in 0..<w { g[y * w + x] = height(x, y) } }
+        return PixelMap(w, h) { x, y in
+            let dx = g[y * w + (x + 1) % w] - g[y * w + (x + w - 1) % w]
+            let dy = g[((y + 1) % h) * w + x] - g[((y + h - 1) % h) * w + x]
+            let n = vnorm(V3(-dx * strength, dy * strength, 1))
+            return (n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5, 1)
+        }
+    }
+
+    @MainActor var image: UIImage {
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let provider = CGDataProvider(data: Data(px) as CFData),
+              let cg = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                               space: space, bitmapInfo: info, provider: provider, decode: nil,
+                               shouldInterpolate: true, intent: .defaultIntent) else { return UIImage() }
+        return UIImage(cgImage: cg)
+    }
+}
+
+/// バックグラウンドで計算しておくピクセル素材
+nonisolated struct PixelKit: Sendable {
+    var furShells: [PixelMap] = []
+    var furBase: PixelMap
+    var pawShells: [PixelMap] = []
+    var feltBump: PixelMap
+    var leatherBump: PixelMap
+    var clothBump: PixelMap
+
+    static func make() -> PixelKit {
+        // 毛並み: ランダムな位置に「毛の束」を植え、層ごとに細くする
+        let n = 256
+        var height = [Float](repeating: 0, count: n * n)
+        var tone = [Float](repeating: 0.5, count: n * n)
+        var dice = Dice(77)
+        for _ in 0..<5200 {
+            let cx = dice.range(0, Float(n)), cy = dice.range(0, Float(n))
+            let r = dice.range(1.5, 2.9), tall = dice.range(0.45, 1), t = dice.range(0.72, 1.14)
+            let R = Int(r) + 1
+            for y in -R...R {
+                for x in -R...R {
+                    let px = Int(cx) + x, py = Int(cy) + y
+                    let dx = Float(px) - cx, dy = Float(py) - cy
+                    let q = 1 - (dx * dx + dy * dy).squareRoot() / r
+                    if q <= 0 { continue }
+                    let i = ((py + n) % n) * n + (px + n) % n
+                    let hh = tall * min(1, q * 1.5)
+                    if hh > height[i] { height[i] = hh; tone[i] = t }
+                }
+            }
+        }
+        func shell(_ t: Float) -> PixelMap {
+            PixelMap(n, n) { x, y in
+                let i = y * n + x
+                let a = smooth(t * 0.86 - 0.06, t * 0.86 + 0.16, height[i]) * (1 - t * 0.35)
+                let s = tone[i]
+                return (s, s, s, a)
+            }
+        }
+        let count = AnimalModel.shellCount
+        let shells = (1...count).map { shell(Float($0) / Float(count)) }
+        let base = PixelMap(n, n) { x, y in let i = y * n + x; let s = 0.55 + height[i] * 0.45; return (s, s, s, 1) }
+        let paws = (1...5).map { shell(Float($0) / 5) }
+        let felt = PixelMap.bump(128, 128, strength: 2.2) { x, y in
+            Noise.hash(x, y, 3) * 0.6 + Noise.value(Float(x) / 3, Float(y) / 8, period: 1000, seed: 4) * 0.5
+        }
+        let leather = PixelMap.bump(256, 256, strength: 3.2) { x, y in
+            // 細胞状のシボ
+            let fx = Float(x) / 256 * 22, fy = Float(y) / 256 * 22
+            var d1: Float = 9, d2: Float = 9
+            for j in -1...1 {
+                for i in -1...1 {
+                    let gx = Int(fx) + i, gy = Int(fy) + j
+                    let wx = (gx + 22) % 22, wy = (gy + 22) % 22
+                    let ox = Float(gx) + Noise.hash(wx, wy, 1) - fx, oy = Float(gy) + Noise.hash(wx, wy, 2) - fy
+                    let d = (ox * ox + oy * oy).squareRoot()
+                    if d < d1 { d2 = d1; d1 = d } else if d < d2 { d2 = d }
+                }
+            }
+            return smooth(0, 0.35, d2 - d1)
+        }
+        let cloth = PixelMap.bump(64, 64, strength: 1.5) { x, y in
+            let a = sin(Float(x) / 64 * 2 * .pi * 8) * 0.5 + 0.5, b = sin(Float(y) / 64 * 2 * .pi * 8) * 0.5 + 0.5
+            return ((x / 4 + y / 4) % 2 == 0 ? a : b) * 0.8
+        }
+        return PixelKit(furShells: shells, furBase: base, pawShells: paws, feltBump: felt, leatherBump: leather, clothBump: cloth)
+    }
+}
+
+extension UIColor {
+    convenience init(hex: Int, alpha: CGFloat = 1) {
+        self.init(red: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255,
+                  blue: CGFloat(hex & 255) / 255, alpha: alpha)
+    }
+}
+
+/// UIKit描画の薄いラッパー
+@MainActor
+struct Canvas {
+    let cg: CGContext
+    let size: CGSize
+
+    static func image(_ w: CGFloat, _ h: CGFloat, opaque: Bool = true, _ draw: (Canvas) -> Void) -> UIImage {
+        let f = UIGraphicsImageRendererFormat()
+        f.scale = 1
+        f.opaque = opaque
+        return UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: f).image { c in
+            draw(Canvas(cg: c.cgContext, size: CGSize(width: w, height: h)))
+        }
+    }
+
+    func fill(_ c: UIColor) { rect(0, 0, size.width, size.height, c) }
+    func rect(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ c: UIColor) {
+        shape(UIBezierPath(rect: CGRect(x: x, y: y, width: w, height: h)), c)
+    }
+    func disc(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat, _ c: UIColor) {
+        shape(UIBezierPath(ovalIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)), c)
+    }
+    func ring(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat, _ w: CGFloat, _ c: UIColor) {
+        line(UIBezierPath(ovalIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)), w, c)
+    }
+    func shape(_ p: UIBezierPath, _ c: UIColor) { c.setFill(); p.fill() }
+    func line(_ p: UIBezierPath, _ w: CGFloat, _ c: UIColor) { c.setStroke(); p.lineWidth = w; p.stroke() }
+    func poly(_ pts: [(CGFloat, CGFloat)], _ c: UIColor) { shape(Canvas.path(pts, close: true), c) }
+    func stroke(_ pts: [(CGFloat, CGFloat)], _ w: CGFloat, _ c: UIColor) { line(Canvas.path(pts, close: false), w, c) }
+
+    static func path(_ pts: [(CGFloat, CGFloat)], close: Bool) -> UIBezierPath {
+        let p = UIBezierPath()
+        for (i, q) in pts.enumerated() {
+            if i == 0 { p.move(to: CGPoint(x: q.0, y: q.1)) } else { p.addLine(to: CGPoint(x: q.0, y: q.1)) }
+        }
+        if close { p.close() }
+        return p
+    }
+
+    func text(_ s: String, _ x: CGFloat, _ y: CGFloat, _ font: UIFont, _ c: UIColor) {
+        let at: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: c]
+        let str = s as NSString
+        let z = str.size(withAttributes: at)
+        str.draw(at: CGPoint(x: x - z.width / 2, y: y - z.height / 2), withAttributes: at)
+    }
+
+    func vertical(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ stops: [(CGFloat, UIColor)]) {
+        cg.saveGState()
+        cg.clip(to: CGRect(x: x, y: y, width: w, height: h))
+        if let g = Canvas.gradient(stops) {
+            cg.drawLinearGradient(g, start: CGPoint(x: x, y: y), end: CGPoint(x: x, y: y + h), options: [])
+        }
+        cg.restoreGState()
+    }
+
+    func glow(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat, _ stops: [(CGFloat, UIColor)]) {
+        if let g = Canvas.gradient(stops) {
+            let c = CGPoint(x: x, y: y)
+            cg.drawRadialGradient(g, startCenter: c, startRadius: 0, endCenter: c, endRadius: r, options: [])
+        }
+    }
+
+    private static func gradient(_ stops: [(CGFloat, UIColor)]) -> CGGradient? {
+        CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: stops.map { $0.1.cgColor } as CFArray,
+                   locations: stops.map { $0.0 })
+    }
+}
+
+/// 質感のプリセットと画像キャッシュ
+@MainActor
+enum Look {
+    private static var cache: [String: UIImage] = [:]
+    static var kit: PixelKit?
+
+    static func image(_ key: String, _ make: () -> UIImage) -> UIImage {
+        if let i = cache[key] { return i }
+        let i = make()
+        cache[key] = i
+        return i
+    }
+    static func pixels(_ key: String, _ make: () -> PixelMap) -> UIImage { image(key) { make().image } }
+
+    static func pbr(_ color: Any, _ rough: CGFloat, metal: CGFloat = 0, normal: UIImage? = nil, bump: CGFloat = 1,
+                    tile: (Float, Float) = (1, 1), normalTile: (Float, Float)? = nil,
+                    emission: Any? = nil, emit: CGFloat = 1) -> SCNMaterial {
+        let m = SCNMaterial()
+        m.lightingModel = .physicallyBased
+        m.diffuse.contents = color
+        m.roughness.contents = NSNumber(value: Double(rough))
+        m.metalness.contents = NSNumber(value: Double(metal))
+        setTile(m.diffuse, tile)
+        if let n = normal {
+            m.normal.contents = n
+            m.normal.intensity = bump
+            setTile(m.normal, normalTile ?? tile)
+        }
+        if let e = emission {
+            m.emission.contents = e
+            m.emission.intensity = emit
+            setTile(m.emission, tile)
+        }
+        return m
+    }
+
+    /// 光源の影響を受けない発光面
+    static func glow(_ color: Any, _ intensity: CGFloat = 1, add: Bool = false, twoSided: Bool = false) -> SCNMaterial {
+        let m = SCNMaterial()
+        m.lightingModel = .constant
+        m.diffuse.contents = color
+        m.diffuse.intensity = intensity
+        m.isDoubleSided = twoSided
+        if add {
+            m.blendMode = .add
+            m.writesToDepthBuffer = false
+        }
+        return m
+    }
+
+    static func setTile(_ p: SCNMaterialProperty, _ t: (Float, Float)) {
+        p.wrapS = .repeat
+        p.wrapT = .repeat
+        p.mipFilter = .linear
+        p.maxAnisotropy = 8
+        if t.0 != 1 || t.1 != 1 { p.contentsTransform = SCNMatrix4MakeScale(t.0, t.1, 1) }
+    }
+
+    static func geometry(_ m: MeshData, _ mat: SCNMaterial) -> SCNGeometry {
+        func src(_ a: [Float], _ s: SCNGeometrySource.Semantic, _ c: Int) -> SCNGeometrySource {
+            let data = a.withUnsafeBufferPointer { Data(buffer: $0) }
+            return SCNGeometrySource(data: data, semantic: s, vectorCount: a.count / c, usesFloatComponents: true,
+                                     componentsPerVector: c, bytesPerComponent: 4, dataOffset: 0, dataStride: 4 * c)
+        }
+        var s = [src(m.pos, .vertex, 3), src(m.nrm, .normal, 3), src(m.uv, .texcoord, 2)]
+        if !m.col.isEmpty { s.append(src(m.col, .color, 4)) }
+        let d = m.idx.withUnsafeBufferPointer { Data(buffer: $0) }
+        let e = SCNGeometryElement(data: d, primitiveType: .triangles, primitiveCount: m.idx.count / 3, bytesPerIndex: 4)
+        let g = SCNGeometry(sources: s, elements: [e])
+        g.materials = [mat]
+        return g
+    }
+
+    // MARK: カード
+
+    static func suitPath(_ s: Suit, _ cx: CGFloat, _ cy: CGFloat, _ r: CGFloat) -> UIBezierPath {
+        let p = UIBezierPath()
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: cx + x * r, y: cy + y * r) }
+        switch s {
+        case .diamond:
+            p.move(to: pt(0, -1.05))
+            p.addQuadCurve(to: pt(0.78, 0), controlPoint: pt(0.30, -0.42))
+            p.addQuadCurve(to: pt(0, 1.05), controlPoint: pt(0.30, 0.42))
+            p.addQuadCurve(to: pt(-0.78, 0), controlPoint: pt(-0.30, 0.42))
+            p.addQuadCurve(to: pt(0, -1.05), controlPoint: pt(-0.30, -0.42))
+        case .heart:
+            p.move(to: pt(0, 1))
+            p.addCurve(to: pt(-0.98, -0.32), controlPoint1: pt(-0.25, 0.62), controlPoint2: pt(-0.98, 0.25))
+            p.addCurve(to: pt(0, -0.48), controlPoint1: pt(-0.98, -1.05), controlPoint2: pt(-0.18, -1.1))
+            p.addCurve(to: pt(0.98, -0.32), controlPoint1: pt(0.18, -1.1), controlPoint2: pt(0.98, -1.05))
+            p.addCurve(to: pt(0, 1), controlPoint1: pt(0.98, 0.25), controlPoint2: pt(0.25, 0.62))
+        case .spade:
+            p.move(to: pt(0, -1.05))
+            p.addCurve(to: pt(-0.95, 0.28), controlPoint1: pt(-0.25, -0.62), controlPoint2: pt(-0.95, -0.25))
+            p.addCurve(to: pt(-0.10, 0.52), controlPoint1: pt(-0.95, 0.85), controlPoint2: pt(-0.32, 0.88))
+            p.addQuadCurve(to: pt(-0.36, 1.02), controlPoint: pt(-0.12, 0.88))
+            p.addLine(to: pt(0.36, 1.02))
+            p.addQuadCurve(to: pt(0.10, 0.52), controlPoint: pt(0.12, 0.88))
+            p.addCurve(to: pt(0.95, 0.28), controlPoint1: pt(0.32, 0.88), controlPoint2: pt(0.95, 0.85))
+            p.addCurve(to: pt(0, -1.05), controlPoint1: pt(0.95, -0.25), controlPoint2: pt(0.25, -0.62))
+        case .club:
+            for (x, y) in [(0.0, -0.52), (-0.50, 0.22), (0.50, 0.22)] as [(CGFloat, CGFloat)] {
+                p.append(UIBezierPath(ovalIn: CGRect(x: cx + (x - 0.47) * r, y: cy + (y - 0.47) * r, width: 0.94 * r, height: 0.94 * r)))
+            }
+            p.append(Canvas.path([(cx - 0.30 * r, cy - 0.2 * r), (cx + 0.30 * r, cy - 0.2 * r), (cx + 0.12 * r, cy + 0.5 * r),
+                                  (cx + 0.34 * r, cy + 1.02 * r), (cx - 0.34 * r, cy + 1.02 * r), (cx - 0.12 * r, cy + 0.5 * r)], close: true))
+        }
+        return p
+    }
+
+    static let red = UIColor(hex: 0xB3121F), ink = UIColor(hex: 0x15151B)
+
+    static func serif(_ size: CGFloat, _ weight: UIFont.Weight = .bold) -> UIFont {
+        let base = UIFont.systemFont(ofSize: size, weight: weight)
+        guard let d = base.fontDescriptor.withDesign(.serif) else { return base }
+        return UIFont(descriptor: d, size: size)
+    }
+
+    static func face(_ c: Card) -> UIImage {
+        image("card\(c.rank)-\(c.suit.rawValue)") {
+            Canvas.image(300, 420) { g in
+                let col = c.suit.isRed ? red : ink
+                g.fill(UIColor(hex: 0xF8F4EA))
+                g.line(UIBezierPath(roundedRect: CGRect(x: 5, y: 5, width: 290, height: 410), cornerRadius: 20), 2, UIColor(hex: 0xCFC6B2))
+                // スマホでも読めるよう大きなインデックス
+                let label = c.rankLabel
+                g.text(label, label.count > 1 ? 62 : 56, 66, serif(label.count > 1 ? 92 : 108), col)
+                g.shape(suitPath(c.suit, 56, 158, 32), col)
+                if c.rank >= 11 && c.rank <= 13 {
+                    let gold = UIColor(hex: 0xB98A2E)
+                    let frame = CGRect(x: 116, y: 60, width: 156, height: 318)
+                    g.vertical(frame.minX, frame.minY, frame.width, frame.height,
+                               [(0, c.suit.isRed ? UIColor(hex: 0x7A0F1B) : UIColor(hex: 0x1B2747)),
+                                (1, c.suit.isRed ? UIColor(hex: 0x3D070E) : UIColor(hex: 0x0B1024))])
+                    g.line(UIBezierPath(rect: frame), 5, gold)
+                    g.line(UIBezierPath(rect: frame.insetBy(dx: 9, dy: 9)), 1.5, gold)
+                    // 王冠
+                    let x = frame.midX, y: CGFloat = 138
+                    let w: CGFloat = c.rank == 11 ? 34 : 46
+                    g.poly([(x - w, y - 22), (x - w * 0.45, y + 2), (x, y - 34), (x + w * 0.45, y + 2), (x + w, y - 22), (x + w * 0.8, y + 28), (x - w * 0.8, y + 28)], gold)
+                    for q in [-w, 0, w] { g.disc(x + q, q == 0 ? y - 38 : y - 26, 6, UIColor(hex: 0xF0D48A)) }
+                    g.text(label, x, 246, serif(120, .heavy), UIColor(hex: 0xF3DDA0))
+                    g.shape(suitPath(c.suit, x, 336, 24), UIColor(hex: 0xF3DDA0))
+                } else {
+                    g.shape(suitPath(c.suit, 190, 262, c.rank == 14 ? 88 : 74), col)
+                }
+            }
+        }
+    }
+
+    static func back() -> UIImage {
+        image("cardback") {
+            Canvas.image(300, 420) { g in
+                g.fill(UIColor(hex: 0xF3EDDF))
+                let r = CGRect(x: 16, y: 16, width: 268, height: 388)
+                g.vertical(r.minX, r.minY, r.width, r.height, [(0, UIColor(hex: 0x7C0E1D)), (0.5, UIColor(hex: 0x9E1626)), (1, UIColor(hex: 0x6A0A17))])
+                let gold = UIColor(hex: 0xD9B25F)
+                g.cg.saveGState()
+                g.cg.clip(to: r)
+                var k: CGFloat = -420
+                while k < 720 {
+                    g.stroke([(k, 0), (k + 420, 420)], 1.4, gold.withAlphaComponent(0.42))
+                    g.stroke([(k, 420), (k + 420, 0)], 1.4, gold.withAlphaComponent(0.42))
+                    k += 24
+                }
+                g.cg.restoreGState()
+                g.line(UIBezierPath(rect: r.insetBy(dx: 7, dy: 7)), 3, gold)
+                g.disc(150, 210, 62, UIColor(hex: 0x5A0813))
+                g.ring(150, 210, 62, 4, gold)
+                g.ring(150, 210, 53, 1.5, gold)
+                // 肉球
+                g.shape(UIBezierPath(ovalIn: CGRect(x: 124, y: 204, width: 52, height: 40)), gold)
+                for (x, y) in [(118, 194), (138, 178), (162, 178), (182, 194)] as [(CGFloat, CGFloat)] {
+                    g.shape(UIBezierPath(ovalIn: CGRect(x: x - 9, y: y - 12, width: 18, height: 24)), gold)
+                }
+            }
+        }
+    }
+
+    // MARK: チップ
+
+    static let chipColors: [(value: Int, main: Int, stripe: Int)] = [
+        (5000, 0xC9992E, 0x2A1D08), (1000, 0xD8C23A, 0x3A2C08), (500, 0x5B2C86, 0xF0E6F5), (100, 0x17171C, 0xE9E3D6),
+        (25, 0x15603A, 0xF1ECDD), (5, 0xA31622, 0xF4EEE2)
+    ]
+
+    static func chipSide(_ i: Int) -> UIImage {
+        image("chipside\(i)") {
+            let c = chipColors[i]
+            return Canvas.image(512, 32) { g in
+                g.fill(UIColor(hex: c.main))
+                for k in 0..<8 { g.rect(CGFloat(k) * 64 + 18, 0, 26, 32, UIColor(hex: c.stripe)) }
+                g.rect(0, 0, 512, 4, UIColor(white: 0, alpha: 0.75))
+                g.rect(0, 4, 512, 3, UIColor(white: 1, alpha: 0.18))
+                g.rect(0, 28, 512, 4, UIColor(white: 0, alpha: 0.5))
+            }
+        }
+    }
+
+    static func chipTop(_ i: Int) -> UIImage {
+        image("chiptop\(i)") {
+            let c = chipColors[i]
+            return Canvas.image(256, 256) { g in
+                g.fill(UIColor(hex: c.main))
+                for k in 0..<8 {
+                    let a = CGFloat(k) * .pi / 4 + 0.35
+                    g.poly([(128 + cos(a - 0.16) * 130, 128 + sin(a - 0.16) * 130), (128 + cos(a + 0.16) * 130, 128 + sin(a + 0.16) * 130),
+                            (128 + cos(a + 0.15) * 92, 128 + sin(a + 0.15) * 92), (128 + cos(a - 0.15) * 92, 128 + sin(a - 0.15) * 92)], UIColor(hex: c.stripe))
+                }
+                g.ring(128, 128, 84, 5, UIColor(hex: c.stripe))
+                g.disc(128, 128, 74, UIColor(hex: 0xF2EBDB))
+                g.text(c.value >= 1000 ? "\(c.value / 1000)K" : "\(c.value)", 128, 128, serif(62, .heavy), UIColor(hex: c.main == 0xD8C23A ? 0x5A4708 : c.main))
+            }
+        }
+    }
+
+    // MARK: 目
+
+    static func eye(_ d: HeadDesign, key: String) -> UIImage {
+        image("eye" + key) {
+            Canvas.image(256, 256) { g in
+                func u(_ v: V3, _ k: Float) -> UIColor {
+                    UIColor(red: CGFloat(clamp01(v.x * k)), green: CGFloat(clamp01(v.y * k)), blue: CGFloat(clamp01(v.z * k)), alpha: 1)
+                }
+                g.fill(UIColor(hex: 0x1A1210))
+                g.glow(128, 128, 112, [(0, UIColor(hex: 0xD9CFC2)), (0.86, UIColor(hex: 0xB9A998)), (1, UIColor(hex: 0x1A1210))])
+                g.disc(128, 128, 92, UIColor(hex: 0x0D0907))
+                g.glow(128, 134, 88, [(0, u(d.iris, 1.5)), (0.45, u(d.iris, 1.15)), (0.8, u(d.iris, 0.7)), (1, u(d.iris, 0.22))])
+                for k in 0..<56 {
+                    let a = CGFloat(k) / 56 * 2 * .pi
+                    g.stroke([(128 + cos(a) * 34, 128 + sin(a) * 34), (128 + cos(a) * 82, 128 + sin(a) * 82)], 1.4,
+                             k % 2 == 0 ? UIColor(white: 1, alpha: 0.13) : UIColor(white: 0, alpha: 0.18))
+                }
+                let p = CGFloat(d.pupil) * 88
+                if d.slitPupil {
+                    g.shape(UIBezierPath(ovalIn: CGRect(x: 128 - p * 0.55, y: 128 - p * 1.7, width: p * 1.1, height: p * 3.4)), .black)
+                } else { g.disc(128, 128, p, .black) }
+                g.disc(104, 98, 15, UIColor(white: 1, alpha: 0.92))
+                g.disc(152, 160, 7, UIColor(white: 1, alpha: 0.35))
+            }
+        }
+    }
+
+    // MARK: 衣装
+
+    struct Outfit {
+        var jacket: Int, lapel: Int, shirt: Int, vest: Int?, tie: Int, bow: Bool, pocket: Int, button: Int, openCollar = false
+    }
+
+    static func outfit(_ a: Animal) -> Outfit {
+        switch a {
+        case .bear: return Outfit(jacket: 0x26382C, lapel: 0x1A281F, shirt: 0xE9E4D8, vest: 0x4A3420, tie: 0x7A1420, bow: true, pocket: 0xD8B25A, button: 0xC79A3C)
+        case .fox: return Outfit(jacket: 0x5C1224, lapel: 0x1B0A10, shirt: 0xEDE6DA, vest: 0x2A0D14, tie: 0xC99A35, bow: false, pocket: 0xE8D9B0, button: 0xD0A645)
+        case .wolf: return Outfit(jacket: 0x2B3038, lapel: 0x20242B, shirt: 0xD7DBE0, vest: 0x23272E, tie: 0x55657A, bow: false, pocket: 0xBCC6D2, button: 0x8D949C)
+        case .tiger: return Outfit(jacket: 0x14181F, lapel: 0x0C0E12, shirt: 0x7E1712, vest: nil, tie: 0, bow: false, pocket: 0xC8701E, button: 0xC79A3C, openCollar: true)
+        case .panda: return Outfit(jacket: 0xE6DFCF, lapel: 0xF4EFE4, shirt: 0xFAF7F0, vest: nil, tie: 0x111114, bow: true, pocket: 0x9E1626, button: 0x1A1A1E)
+        case .rabbit: return Outfit(jacket: 0x54718F, lapel: 0x456079, shirt: 0xF4EFE6, vest: 0xC7B79A, tie: 0x8E3B57, bow: true, pocket: 0xF0D7DE, button: 0xE2C27A)
+        case .lion: return Outfit(jacket: 0x16213F, lapel: 0xB08A3A, shirt: 0xF2ECDE, vest: 0x8E6B2A, tie: 0x5E0F1C, bow: false, pocket: 0xE9D9A8, button: 0xE2BC58)
+        case .panther: return Outfit(jacket: 0x111016, lapel: 0x25232B, shirt: 0x1D1B22, vest: nil, tie: 0x6A0F1D, bow: true, pocket: 0xA8182A, button: 0x9A9AA4)
+        }
+    }
+
+    static func torso(_ a: Animal) -> UIImage {
+        image("torso\(a.rawValue)") {
+            let o = outfit(a)
+            return Canvas.image(1024, 512) { g in
+                g.fill(UIColor(hex: o.jacket))
+                let cx: CGFloat = 256
+                let top: CGFloat = 70, low: CGFloat = o.vest == nil ? 330 : 300
+                let dark = UIColor(white: 0, alpha: 0.35)
+                // シャツとベスト
+                g.poly([(cx - 92, top - 70), (cx + 92, top - 70), (cx + 70, top + 60), (cx, low), (cx - 70, top + 60)], UIColor(hex: o.shirt))
+                for k in 0..<5 { g.rect(cx - 40 + CGFloat(k) * 18, top, 1.5, 200, UIColor(white: 0, alpha: 0.07)) }
+                if let v = o.vest {
+                    g.poly([(cx - 66, 170), (cx, 262), (cx + 66, 170), (cx + 74, 200), (cx + 40, 360), (cx, 340), (cx - 40, 360), (cx - 74, 200)], UIColor(hex: v))
+                    g.stroke([(cx - 66, 170), (cx, 262), (cx + 66, 170)], 3, UIColor(white: 1, alpha: 0.14))
+                    for k in 0..<3 { g.disc(cx, 280 + CGFloat(k) * 22, 4.5, UIColor(hex: o.button)) }
+                }
+                if o.openCollar {
+                    g.poly([(cx - 40, top - 70), (cx + 40, top - 70), (cx, 176)], UIColor(hex: 0xE8D9C4))
+                } else if !o.bow {
+                    g.poly([(cx - 13, 100), (cx + 13, 100), (cx + 9, 122), (cx + 21, 236), (cx, 262), (cx - 21, 236), (cx - 9, 122)], UIColor(hex: o.tie))
+                    g.stroke([(cx - 9, 122), (cx + 9, 122)], 3, dark)
+                    for k in 0..<6 { g.stroke([(cx - 15, 146 + CGFloat(k) * 18), (cx + 15, 134 + CGFloat(k) * 18)], 2.4, UIColor(white: 1, alpha: 0.16)) }
+                } else {
+                    for k in 0..<4 { g.disc(cx, 140 + CGFloat(k) * 30, 3.4, UIColor(white: 0, alpha: 0.55)) }
+                }
+                // 襟
+                for s in [CGFloat(-1), 1] {
+                    let shade = [(cx + s * 98, 6), (cx + s * 150, 118), (cx + s * 124, 142), (cx + s * 136, 168), (cx + s * 8, low + 34), (cx, low + 6), (cx + s * 62, 130)] as [(CGFloat, CGFloat)]
+                    g.poly(shade.map { ($0.0 + s * 5, $0.1 + 5) }, dark)
+                    g.poly(shade, UIColor(hex: o.lapel))
+                    g.stroke([shade[1], shade[2], shade[3]], 2.5, dark)
+                    g.stroke([shade[0], shade[6], shade[5]], 2, UIColor(white: 1, alpha: 0.10))
+                    // カラー
+                    g.poly([(cx + s * 4, 92), (cx + s * 60, 40), (cx + s * 66, 96), (cx + s * 34, 134)], UIColor(hex: o.shirt))
+                    g.stroke([(cx + s * 4, 92), (cx + s * 34, 134), (cx + s * 66, 96)], 2, UIColor(white: 0, alpha: 0.25))
+                }
+                g.stroke([(cx, low + 6), (cx + 6, 512)], 2.5, dark)
+                for k in 0..<2 {
+                    g.disc(cx + 16, low + 34 + CGFloat(k) * 48, 8, dark)
+                    g.disc(cx + 14, low + 32 + CGFloat(k) * 48, 7, UIColor(hex: o.button))
+                }
+                // ポケットチーフ
+                g.stroke([(cx + 128, 214), (cx + 184, 206)], 4, dark)
+                g.poly([(cx + 134, 212), (cx + 142, 186), (cx + 152, 202), (cx + 162, 182), (cx + 174, 206)], UIColor(hex: o.pocket))
+            }
+        }
+    }
+}
+
+// MARK: - 7. キャラクターの組み立てと演技
+
+@MainActor
+final class Vault {
+    static let shared = Vault()
+    private var models: [Animal: AnimalModel] = [:]
+    private var parts: [Animal: Parts] = [:]
+
+    struct Parts {
+        var head: SCNGeometry, headShells: [SCNGeometry]
+        var mouth: SCNGeometry, nose: SCNGeometry, torso: SCNGeometry, sleeve: SCNGeometry
+        var paw: SCNGeometry, pawShells: [SCNGeometry], claws: SCNGeometry
+        var model: AnimalModel
+    }
+
+    /// 必要な動物を並列に彫刻する
+    func prepare(_ animals: [Animal]) async {
+        if Look.kit == nil { Look.kit = await Task.detached(priority: .userInitiated) { PixelKit.make() }.value }
+        let todo = Set(animals).filter { models[$0] == nil }
+        let jobs = todo.map { a in Task.detached(priority: .userInitiated) { AnimalModel.make(a) } }
+        for j in jobs { let m = await j.value; models[m.animal] = m }
+    }
+
+    func get(_ a: Animal) -> Parts? {
+        if let p = parts[a] { return p }
+        guard let m = models[a], let kit = Look.kit else { return nil }
+        func furMat(_ img: UIImage, shell: Bool) -> SCNMaterial {
+            let mat = Look.pbr(img, 0.88)
+            if shell {
+                mat.blendMode = .alpha
+                mat.writesToDepthBuffer = false
+            }
+            return mat
+        }
+        let shellImgs = kit.furShells.enumerated().map { i, p in Look.pixels("fs\(i)") { p } }
+        let pawImgs = kit.pawShells.enumerated().map { i, p in Look.pixels("ps\(i)") { p } }
+        let base = Look.pixels("fb") { kit.furBase }
+        let cloth = Look.pixels("cloth") { kit.clothBump }
+        let o = Look.outfit(a)
+        let skin = Look.pbr(UIColor(hex: 0x120A08), 0.45)
+        let nc = m.design.noseColor
+        let noseMat = Look.pbr(UIColor(red: CGFloat(nc.x), green: CGFloat(nc.y), blue: CGFloat(nc.z), alpha: 1), 0.26,
+                               normal: Look.pixels("leather") { kit.leatherBump }, bump: 0.35, normalTile: (3, 3))
+        let p = Parts(
+            head: Look.geometry(m.head.base, furMat(base, shell: false)),
+            headShells: zip(m.head.shells, shellImgs).map { Look.geometry($0.0, furMat($0.1, shell: true)) },
+            mouth: Look.geometry(m.mouth, skin),
+            nose: Look.geometry(m.nose, noseMat),
+            torso: Look.geometry(m.torso, Look.pbr(Look.torso(a), 0.72, normal: cloth, bump: 0.5, normalTile: (60, 30))),
+            sleeve: Look.geometry(m.sleeve, Look.pbr(UIColor(hex: o.jacket), 0.72, normal: cloth, bump: 0.4)),
+            paw: Look.geometry(m.paw.base, furMat(base, shell: false)),
+            pawShells: zip(m.paw.shells, pawImgs).map { Look.geometry($0.0, furMat($0.1, shell: true)) },
+            claws: Look.geometry(m.claws, Look.pbr(UIColor(hex: 0x1C1614), 0.3)),
+            model: m)
+        parts[a] = p
+        return p
+    }
+}
+
+@MainActor
+final class CharacterRig {
+    enum Mood { case idle, bet, call, check, fold, allIn, think, win, lose, peek }
+
+    let animal: Animal
+    let root = SCNNode()
+    private let body = SCNNode()
+    private let torso = SCNNode()
+    private let neck = SCNNode()        // 視線
+    private let sway = SCNNode()        // 演技
+    private let head = SCNNode()
+    private var arms: [SCNNode] = []
+    private var lids: [SCNNode] = []
+    private var eyes: [SCNNode] = []
+    let headHeight: Float
+
+    static let lidOpen: CGFloat = -0.62
+    static let headSize: Float = 0.146
+
+    init?(_ a: Animal, order: Int) {
+        guard let p = Vault.shared.get(a) else { return nil }
+        animal = a
+        let d = p.model.design
+        let o = Look.outfit(a)
+        let hs = CharacterRig.headSize * d.headScale
+        headHeight = 0.345 + hs * (d.bigEar ? 2.2 : 1.35)
+
+        root.addChildNode(body)
+        torso.geometry = p.torso
+        body.addChildNode(torso)
+
+        // 首飾り
+        if o.bow { body.addChildNode(CharacterRig.bowTie(UIColor(hex: o.tie), bulk: p.model.bulk)) }
+
+        // 腕
+        for side in [Float(1), Float(-1)] {
+            let flip = SCNNode()
+            flip.scale = SCNVector3(side, 1, 1)
+            let pivot = V3(0.185 * p.model.bulk, 0.10, -0.10)
+            let arm = SCNNode()
+            arm.position = SCNVector3(pivot.x, pivot.y, pivot.z)
+            let inner = SCNNode()
+            inner.position = SCNVector3(-pivot.x, -pivot.y, -pivot.z)
+            inner.addChildNode(SCNNode(geometry: p.sleeve))
+            inner.addChildNode(CharacterRig.pawNode(p, order: order))
+            let cuff = SCNNode(geometry: SCNTorus(ringRadius: 0.037, pipeRadius: 0.009))
+            cuff.geometry?.materials = [Look.pbr(UIColor(hex: o.shirt), 0.7)]
+            cuff.position = SCNVector3(0.151, 0.036, 0.183)
+            cuff.eulerAngles = SCNVector3(Float.pi / 2, -0.55, 0)
+            inner.addChildNode(cuff)
+            arm.addChildNode(inner)
+            flip.addChildNode(arm)
+            body.addChildNode(flip)
+            arms.append(arm)
+        }
+
+        // 頭
+        neck.position = SCNVector3(0, 0.245, -0.075)
+        body.addChildNode(neck)
+        neck.addChildNode(sway)
+        head.position = SCNVector3(0, 0.105, 0.035)
+        head.scale = SCNVector3(hs, hs, hs)
+        sway.addChildNode(head)
+        head.addChildNode(SCNNode(geometry: p.head))
+        for (i, g) in p.headShells.enumerated() {
+            let n = SCNNode(geometry: g)
+            n.castsShadow = false
+            n.renderingOrder = order * 20 + 10 + i
+            head.addChildNode(n)
+        }
+        head.addChildNode(SCNNode(geometry: p.mouth))
+        head.addChildNode(SCNNode(geometry: p.nose))
+
+        let clay = Clay(d.blobs)
+        let surf = clay.snap(d.eye), sn = clay.normal(surf, 0.05)
+        let ec = surf - sn * (d.eyeR * 0.42)
+        let eyeGeo = Look.geometry(Shape.eyeball(), Look.pbr(Look.eye(d, key: "\(a.rawValue)"), 0.06))
+        let lidMat = Look.pbr(UIColor(red: CGFloat(d.lidColor.x), green: CGFloat(d.lidColor.y), blue: CGFloat(d.lidColor.z), alpha: 1), 0.75)
+        lidMat.isDoubleSided = true
+        let lidGeo = Look.geometry(Shape.dome(), lidMat)
+        for side in [Float(1), Float(-1)] {
+            let socket = SCNNode()
+            socket.position = SCNVector3(ec.x * side, ec.y, ec.z)
+            socket.eulerAngles = SCNVector3(-0.05, side * d.eyeTurn * .pi / 180, 0)
+            let ball = SCNNode(geometry: eyeGeo)
+            ball.scale = SCNVector3(d.eyeR, d.eyeR, d.eyeR)
+            // 目が外を向きすぎないよう瞳は内寄せ
+            ball.eulerAngles = SCNVector3(0, -side * d.eyeTurn * 0.55 * .pi / 180, 0)
+            socket.addChildNode(ball)
+            eyes.append(ball)
+            let up = SCNNode(geometry: lidGeo)
+            up.scale = SCNVector3(d.eyeR * 1.07, d.eyeR * 1.07, d.eyeR * 1.07)
+            up.eulerAngles = SCNVector3(Float(CharacterRig.lidOpen), 0, 0)
+            socket.addChildNode(up)
+            lids.append(up)
+            let low = SCNNode(geometry: lidGeo)
+            low.scale = up.scale
+            low.eulerAngles = SCNVector3(Float.pi + 0.72, 0, 0)
+            socket.addChildNode(low)
+            head.addChildNode(socket)
+        }
+        if a != .bear && a != .panda { addWhiskers(d) }
+        startIdle()
+    }
+
+    static func pawNode(_ p: Vault.Parts, order: Int) -> SCNNode {
+        let n = SCNNode()
+        n.addChildNode(SCNNode(geometry: p.paw))
+        for (i, g) in p.pawShells.enumerated() {
+            let s = SCNNode(geometry: g)
+            s.castsShadow = false
+            s.renderingOrder = order * 20 + 5 + i
+            n.addChildNode(s)
+        }
+        n.addChildNode(SCNNode(geometry: p.claws))
+        return n
+    }
+
+    private static func bowTie(_ c: UIColor, bulk: Float) -> SCNNode {
+        let clay = Clay([
+            .ball(v3(0.030, 0, 0), v3(0.030, 0.021, 0.010), k: 0.006, rot: v3(0, 12, 8), mirror: true),
+            .ball(v3(0.052, 0.002, -0.003), v3(0.012, 0.026, 0.010), k: 0.012, mirror: true),
+            .ball(v3(0, 0, 0.005), v3(0.010, 0.013, 0.010), k: 0.003)
+        ])
+        let m = clay.mesh(min: v3(-0.08, -0.04, -0.03), max: v3(0.08, 0.04, 0.03), cell: 0.0048)
+        let n = SCNNode(geometry: Look.geometry(m, Look.pbr(c, 0.38)))
+        n.position = SCNVector3(0, 0.158, 0.030 * bulk + 0.002)
+        n.eulerAngles = SCNVector3(-0.25, 0, 0)
+        return n
+    }
+
+    private func addWhiskers(_ d: HeadDesign) {
+        let clay = Clay(d.blobs)
+        var m = MeshData()
+        let z = d.nose.z - 0.16
+        for side in [Float(1), Float(-1)] {
+            for k in 0..<4 {
+                let root = clay.snap(V3(0.22, d.nose.y - 0.14 - Float(k % 2) * 0.07, z - Float(k) * 0.07))
+                let out = V3(0.62 + Float(k) * 0.05, 0.10 - Float(k) * 0.09, -0.12)
+                let pts = (0...6).map { i -> V3 in
+                    let t = Float(i) / 6
+                    let q = root + out * t + V3(0, -0.16 * t * t, 0)
+                    return V3(q.x * side, q.y, q.z)
+                }
+                m.append(Shape.tube(pts, radius: { 0.0065 * (1.05 - $0) }, sides: 4))
+            }
+        }
+        let n = SCNNode(geometry: Look.geometry(m, Look.pbr(UIColor(hex: animal == .panther ? 0x8D8A88 : 0xEDE8E0), 0.4)))
+        n.castsShadow = false
+        head.addChildNode(n)
+    }
+
+    // MARK: 演技
+
+    private func ease(_ a: SCNAction) -> SCNAction { a.timingMode = .easeInEaseOut; return a }
+    private func turn(_ x: CGFloat, _ y: CGFloat, _ z: CGFloat, _ t: TimeInterval) -> SCNAction {
+        ease(.rotateTo(x: x, y: y, z: z, duration: t))
+    }
+
+    private func startIdle() {
+        let t = Double.random(in: 1.7...2.3)
+        body.runAction(.repeatForever(.sequence([ease(.moveBy(x: 0, y: 0.005, z: 0.002, duration: t)),
+                                                 ease(.moveBy(x: 0, y: -0.005, z: -0.002, duration: t))])))
+        for (i, lid) in lids.enumerated() {
+            _ = i
+            lid.runAction(.repeatForever(.sequence([.wait(duration: 3.4),
+                                                    .rotateTo(x: 0.72, y: 0, z: 0, duration: 0.07),
+                                                    .rotateTo(x: CharacterRig.lidOpen, y: 0, z: 0, duration: 0.13)])))
+        }
+        idleHead()
+    }
+
+    private func idleHead() {
+        let a = CGFloat.random(in: 0.02...0.05), t = Double.random(in: 1.6...2.6)
+        sway.runAction(.repeatForever(.sequence([turn(a, 0.05, a * 0.8, t), turn(-a * 0.6, -0.04, -a, t * 1.2), turn(0, 0, 0, t)])), forKey: "act")
+    }
+
+    /// シーン座標の点を見る
+    func gaze(at world: SCNVector3, in space: SCNNode, duration: TimeInterval = 0.55) {
+        let p = root.convertPosition(world, from: space)
+        let dx = p.x, dy = p.y - 0.36, dz = max(0.05, p.z + 0.05)
+        let yaw = max(-1.0, min(1.0, atan2(dx, dz)))
+        let pitch = max(-0.45, min(0.40, -atan2(dy, (dx * dx + dz * dz).squareRoot())))
+        neck.runAction(turn(CGFloat(pitch * 0.85), CGFloat(yaw * 0.8), 0, duration), forKey: "gaze")
+        for e in eyes {
+            _ = e
+        }
+    }
+
+    func act(_ mood: Mood) {
+        sway.removeAction(forKey: "act")
+        var seq: [SCNAction] = []
+        switch mood {
+        case .idle: break
+        case .check:
+            // コンコンと卓を叩く
+            seq = [turn(0.10, 0, 0, 0.16), turn(0, 0, 0, 0.25)]
+            let knock = SCNAction.sequence([turn(-0.16, 0, 0, 0.12), turn(0.02, 0, 0, 0.08), turn(-0.13, 0, 0, 0.10), turn(0, 0, 0, 0.10)])
+            arms[0].runAction(knock)
+        case .call, .bet:
+            seq = [turn(0.12, 0, 0, 0.22), turn(0, 0, 0, 0.45)]
+            push(0.10, 0.3)
+        case .allIn:
+            seq = [turn(0.20, 0, 0, 0.35), .wait(duration: 0.5), turn(-0.10, 0, 0, 0.4), .wait(duration: 0.8), turn(0, 0, 0, 0.5)]
+            push(0.17, 0.45)
+        case .fold:
+            seq = [turn(0.16, 0.22, 0, 0.3), turn(0.16, -0.18, 0, 0.35), turn(0.12, 0, 0, 0.3), .wait(duration: 0.8), turn(0, 0, 0, 0.6)]
+        case .think:
+            seq = [turn(0.10, 0.08, 0.14, 0.7), .wait(duration: 1.2), turn(-0.05, -0.08, 0.06, 0.8), .wait(duration: 0.9)]
+        case .peek:
+            seq = [turn(0.34, 0, 0, 0.45), .wait(duration: 0.8), turn(0, 0, 0, 0.5)]
+        case .win:
+            seq = [turn(-0.22, 0, 0.08, 0.3), turn(-0.10, 0.10, -0.08, 0.3), turn(-0.22, -0.10, 0.08, 0.3), turn(-0.08, 0, 0, 0.4), .wait(duration: 0.7), turn(0, 0, 0, 0.5)]
+            for (i, a) in arms.enumerated() {
+                _ = i
+                a.runAction(.sequence([turn(-0.55, 0, 0.18, 0.35), .wait(duration: 0.9), turn(0, 0, 0, 0.5)]))
+            }
+        case .lose:
+            seq = [turn(0.38, 0, 0.10, 0.8), .wait(duration: 1.4), turn(0, 0, 0, 0.9)]
+        }
+        let total = seq.reduce(0) { $0 + $1.duration }
+        sway.runAction(.sequence(seq), forKey: "act")
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64((total + 0.05) * 1_000_000_000))
+            self?.idleHead()
+        }
+    }
+
+    private func push(_ d: CGFloat, _ t: TimeInterval) {
+        arms[0].runAction(.sequence([ease(.moveBy(x: -0.03, y: 0.015, z: d, duration: t)), .wait(duration: 0.12), ease(.moveBy(x: 0.03, y: -0.015, z: -d, duration: t * 1.3))]))
+        body.runAction(.sequence([ease(.moveBy(x: 0, y: -0.008, z: d * 0.35, duration: t)), .wait(duration: 0.15), ease(.moveBy(x: 0, y: 0.008, z: -d * 0.35, duration: t * 1.4))]))
+    }
+}
+
+// MARK: - 8. 会場
+
+nonisolated enum Venue: Int, Codable, CaseIterable, Sendable, Identifiable {
+    case bar = 0, casino, beach
+    var id: Int { rawValue }
+    var title: String { ["古びたバー", "カジノVIPルーム", "リゾート地の海辺"][rawValue] }
+    var subtitle: String { ["煙と琥珀色の灯り、雨の夜", "摩天楼を見下ろす特別室", "夕陽が沈む、波打ち際の卓"][rawValue] }
+    var icon: String { ["wineglass", "crown", "beach.umbrella"][rawValue] }
+}
+
+/// 会場計算用のピクセル素材
+nonisolated struct VenuePixels: Sendable {
+    var maps: [String: PixelMap] = [:]
+
+    static func make(_ v: Venue) -> VenuePixels {
+        var m: [String: PixelMap] = [:]
+        func wood(_ base: V3, _ dark: V3, planks: Int, seed: Int) -> PixelMap {
+            PixelMap.color(256, 256) { x, y in
+                let pw = 256 / planks, id = x / pw
+                let off = Noise.hash(id, seed) * 256
+                let edge = Float(min(x % pw, pw - 1 - x % pw))
+                let g = Noise.fbm(Float(x) / 5, (Float(y) + off) / 46, octaves: 3, seed: seed + id)
+                let ring = sin((g * 9 + Float(x) * 0.05) * 3) * 0.5 + 0.5
+                var c = mixv(dark, base, clamp01(g * 0.75 + ring * 0.3))
+                c *= 0.78 + 0.40 * Noise.hash(id, seed + 9)
+                let joint = abs((Float(y) + off * 3).truncatingRemainder(dividingBy: 256) - 128)
+                return c * (edge < 1 || joint < 1 ? 0.25 : (edge < 2 ? 0.7 : 1))
+            }
+        }
+        /// 環境光(映り込み)用の全天球画像
+        func sky(_ f: (Float, Float) -> V3) -> PixelMap {
+            PixelMap.color(256, 128) { x, y in f(Float(x) / 256, 1 - Float(y) / 128 * 2) }
+        }
+        func blob(_ u: Float, _ h: Float, _ cu: Float, _ ch: Float, _ r: Float) -> Float {
+            var du = abs(u - cu); if du > 0.5 { du = 1 - du }
+            let d = ((du * 4) * (du * 4) + (h - ch) * (h - ch)).squareRoot()
+            return smooth(r, r * 0.3, d)
+        }
+        switch v {
+        case .bar:
+            m["floor"] = wood(Zoo.rgb(0x6A4526), Zoo.rgb(0x2C1A0E), planks: 4, seed: 11)
+            m["panel"] = wood(Zoo.rgb(0x5A331A), Zoo.rgb(0x23120A), planks: 2, seed: 31)
+            m["brick"] = PixelMap.color(256, 256) { x, y in
+                let row = y / 32, sx = x + (row % 2) * 32
+                let bx = sx % 64, by = y % 32
+                let e = Float(min(bx, 63 - bx, by, 31 - by))
+                let id = Noise.hash((sx / 64) % 4, row, 5)
+                let n = Noise.fbm(Float(x) / 9, Float(y) / 9, octaves: 3, seed: 6)
+                let b = mixv(Zoo.rgb(0x5B2A1D), Zoo.rgb(0x8A4B34), id * 0.6 + n * 0.5)
+                return mixv(Zoo.rgb(0x2C2622), b, smooth(1, 3.2, e + n * 1.6)) * (0.65 + n * 0.5)
+            }
+            m["brickN"] = PixelMap.bump(256, 256, strength: 2.2) { x, y in
+                let row = y / 32, sx = x + (row % 2) * 32
+                let bx = sx % 64, by = y % 32
+                return smooth(0.5, 4, Float(min(bx, 63 - bx, by, 31 - by))) + Noise.value(Float(x) / 3, Float(y) / 3, seed: 2) * 0.4
+            }
+            m["env"] = sky { u, h in
+                var c = mixv(Zoo.rgb(0x140B07), Zoo.rgb(0x3A2414), smooth(-0.8, 0.8, h))
+                c += Zoo.rgb(0xFFC67A) * (blob(u, h, 0.5, 0.9, 0.35) + blob(u, h, 0.25, 0.25, 0.10) + blob(u, h, 0.62, 0.3, 0.12) + blob(u, h, 0.85, 0.35, 0.10))
+                c += Zoo.rgb(0x6FA8D8) * blob(u, h, 0.05, 0.15, 0.22) * 0.8
+                return c
+            }
+        case .casino:
+            m["floor"] = PixelMap.color(256, 256) { x, y in
+                let fx = Float(x) / 256 * 2 * .pi, fy = Float(y) / 256 * 2 * .pi
+                let a = cos(fx * 2) + cos(fy * 2), b = cos(fx * 4) * cos(fy * 4)
+                let n = Noise.hash(x, y, 8) * 0.16 + 0.88
+                var c = Zoo.rgb(0x4A0C16)
+                if abs(a) < 0.12 { c = Zoo.rgb(0xA9803A) }
+                else if a > 1.35 { c = Zoo.rgb(0x8C6526) }
+                else if a < -1.2 { c = Zoo.rgb(0x1B1230) }
+                else if abs(b) < 0.10 { c = Zoo.rgb(0x6C1A24) }
+                return c * n
+            }
+            m["marble"] = PixelMap.color(256, 256) { x, y in
+                let n = Noise.fbm(Float(x) / 42, Float(y) / 42, octaves: 5, period: 6, seed: 12)
+                let vein = abs(sin((Float(x) / 256 + Float(y) / 256 + n * 1.4) * .pi * 2))
+                return mixv(Zoo.rgb(0xB88A3C), mixv(Zoo.rgb(0x17120F), Zoo.rgb(0x2C2420), n), smooth(0.0, 0.09, vein))
+            }
+            m["panel"] = wood(Zoo.rgb(0x5A2616), Zoo.rgb(0x2A0E08), planks: 1, seed: 44)
+            m["env"] = sky { u, h in
+                var c = mixv(Zoo.rgb(0x1A0709), Zoo.rgb(0x4A2A18), smooth(-0.9, 0.7, h))
+                let k = blob(u, h, 0.5, 0.95, 0.4) + blob(u, h, 0.15, 0.4, 0.13) + blob(u, h, 0.38, 0.4, 0.10) + blob(u, h, 0.64, 0.4, 0.10) + blob(u, h, 0.86, 0.4, 0.13)
+                c += Zoo.rgb(0xFFDDA0) * k
+                return c
+            }
+        case .beach:
+            m["sand"] = PixelMap.color(256, 256) { x, y in
+                let n = Noise.fbm(Float(x) / 20, Float(y) / 20, octaves: 4, period: 13, seed: 15)
+                return mixv(Zoo.rgb(0xB98B5C), Zoo.rgb(0xE2BE8C), n) * (0.86 + 0.2 * Noise.hash(x, y, 4))
+            }
+            m["sandN"] = PixelMap.bump(256, 256, strength: 5) { x, y in
+                let n = Noise.fbm(Float(x) / 16, Float(y) / 16, octaves: 3, period: 16, seed: 25)
+                return n + 0.16 * sin((Float(y) / 256 * 14 + n * 1.2) * 2 * .pi)
+            }
+            m["water"] = PixelMap.bump(256, 256, strength: 6) { x, y in
+                Noise.fbm(Float(x) / 32, Float(y) / 11, octaves: 4, period: 8, seed: 35)
+            }
+            m["deck"] = wood(Zoo.rgb(0xA87B4E), Zoo.rgb(0x5E3E22), planks: 4, seed: 51)
+            m["sky"] = PixelMap.color(1024, 512) { x, y in
+                VenuePixels.sunset(Float(x) / 1024, 1 - Float(y) / 512 * 2, detail: true)
+            }
+            m["env"] = sky { u, h in
+                VenuePixels.sunset(u, h, detail: false) + Zoo.rgb(0xFFC070) * blob(u, h, 0.5, 0.10, 0.22)
+            }
+        }
+        return VenuePixels(maps: m)
+    }
+
+    /// 夕焼け空。u=0.5 が太陽の方向、h は -1(真下)〜1(真上)
+    static func sunset(_ u: Float, _ h: Float, detail: Bool) -> V3 {
+        let k = clamp01(h)
+        var c = mixv(Zoo.rgb(0xFFB35A), Zoo.rgb(0xF0745A), smooth(0, 0.12, k))
+        c = mixv(c, Zoo.rgb(0x9A5488), smooth(0.10, 0.32, k))
+        c = mixv(c, Zoo.rgb(0x33386E), smooth(0.28, 0.62, k))
+        c = mixv(c, Zoo.rgb(0x141A40), smooth(0.6, 1, k))
+        let du = min(abs(u - 0.5), 1 - abs(u - 0.5)) * 2
+        c = mixv(c, mixv(Zoo.rgb(0x5A4A7E), Zoo.rgb(0x1D2350), smooth(0, 0.6, k)), smooth(0.25, 1.0, du) * 0.75)
+        let sun = (du * 3.14 * du * 3.14 + (h - 0.07) * (h - 0.07) * 2.4).squareRoot()
+        c += Zoo.rgb(0xFFB060) * (0.55 * smooth(0.55, 0, sun))
+        if detail {
+            // 雲
+            let n = Noise.fbm(u * 26, h * 34 + 40, octaves: 5, period: 26, seed: 61)
+            let cloud = smooth(0.50, 0.74, n) * smooth(0.02, 0.12, h) * smooth(0.75, 0.3, h)
+            let lit = mixv(Zoo.rgb(0x5B3A66), Zoo.rgb(0xFFA46C), clamp01(1 - k * 2.4) * (1 - du * 0.7))
+            c = mixv(c, lit, cloud * 0.8)
+            if h > 0.3 {
+                let s = Noise.hash(Int(u * 1024), Int(h * 256), 71)
+                if s > 0.9975 { c += v3(0.7, 0.7, 0.8) * smooth(0.3, 0.7, h) * (1 - cloud) }
+            }
+        }
+        if h < 0 { c = mixv(Zoo.rgb(0xB06A50), Zoo.rgb(0x2A2438), smooth(0, -0.5, h)) }
+        return c
+    }
+}
+
+@MainActor
+final class VenueSet {
+    let root = SCNNode()
+    let venue: Venue
+    private let px: VenuePixels
+    static let floorY: Float = -0.78
+
+    static func load(_ v: Venue) async -> VenueSet {
+        let p = await Task.detached(priority: .userInitiated) { VenuePixels.make(v) }.value
+        return VenueSet(v, p)
+    }
+
+    init(_ v: Venue, _ p: VenuePixels) {
+        venue = v
+        px = p
+        switch v {
+        case .bar: buildBar()
+        case .casino: buildCasino()
+        case .beach: buildBeach()
+        }
+    }
+
+    func tex(_ k: String) -> UIImage { Look.pixels("v\(venue.rawValue)\(k)") { px.maps[k] ?? PixelMap(1, 1) { _, _ in (1, 1, 1, 1) } } }
+
+    // MARK: 部品
+
+    @discardableResult
+    private func add(_ g: SCNGeometry, _ m: SCNMaterial, _ x: Float, _ y: Float, _ z: Float, to parent: SCNNode? = nil,
+                     rot: (Float, Float, Float) = (0, 0, 0), shadow: Bool = false) -> SCNNode {
+        g.materials = [m]
+        let n = SCNNode(geometry: g)
+        n.position = SCNVector3(x, y, z)
+        n.eulerAngles = SCNVector3(rot.0, rot.1, rot.2)
+        n.castsShadow = shadow
+        (parent ?? root).addChildNode(n)
+        return n
+    }
+    private func box(_ w: CGFloat, _ h: CGFloat, _ d: CGFloat, _ c: CGFloat = 0) -> SCNBox {
+        SCNBox(width: w, height: h, length: d, chamferRadius: c)
+    }
+
+    @discardableResult
+    private func omni(_ hex: Int, _ intensity: CGFloat, _ x: Float, _ y: Float, _ z: Float, reach: CGFloat) -> SCNNode {
+        let l = SCNLight()
+        l.type = .omni
+        l.color = UIColor(hex: hex)
+        l.intensity = intensity
+        l.attenuationStartDistance = 0
+        l.attenuationEndDistance = reach
+        l.attenuationFalloffExponent = 2
+        let n = SCNNode()
+        n.light = l
+        n.position = SCNVector3(x, y, z)
+        root.addChildNode(n)
+        return n
+    }
+
+    /// 卓を照らす主照明
+    private func keyLight(_ hex: Int, _ intensity: CGFloat, _ x: Float, _ y: Float, _ z: Float, inner: CGFloat, outer: CGFloat) {
+        let l = SCNLight()
+        l.type = .spot
+        l.color = UIColor(hex: hex)
+        l.intensity = intensity
+        l.spotInnerAngle = inner
+        l.spotOuterAngle = outer
+        l.attenuationStartDistance = 0
+        l.attenuationEndDistance = 7
+        l.attenuationFalloffExponent = 1
+        l.castsShadow = true
+        l.shadowMode = .deferred
+        l.shadowMapSize = CGSize(width: 2048, height: 2048)
+        l.shadowSampleCount = 12
+        l.shadowRadius = 5
+        l.shadowBias = 4
+        l.shadowColor = UIColor(white: 0, alpha: 0.72)
+        l.zNear = 0.2
+        l.zFar = 8
+        let n = SCNNode()
+        n.light = l
+        n.position = SCNVector3(x, y, z)
+        n.look(at: SCNVector3(0, 0, -0.05))
+        root.addChildNode(n)
+    }
+
+    private func flicker(_ n: SCNNode, _ low: CGFloat) {
+        n.runAction(.repeatForever(.sequence([.fadeOpacity(to: low, duration: 0.09), .fadeOpacity(to: 1, duration: 0.14),
+                                              .fadeOpacity(to: (low + 1) / 2, duration: 0.2), .fadeOpacity(to: 1, duration: 0.11)])))
+    }
+
+    static func softDot() -> UIImage {
+        Look.image("dot") {
+            Canvas.image(64, 64, opaque: false) { g in
+                g.glow(32, 32, 32, [(0, UIColor(white: 1, alpha: 1)), (0.35, UIColor(white: 1, alpha: 0.45)), (1, UIColor(white: 1, alpha: 0))])
+            }
+        }
+    }
+
+    private func halo(_ hex: Int, _ size: CGFloat, _ alpha: CGFloat, _ x: Float, _ y: Float, _ z: Float) {
+        let m = Look.glow(VenueSet.softDot(), 1, add: true)
+        m.multiply.contents = UIColor(hex: hex)
+        let n = add(SCNPlane(width: size, height: size), m, x, y, z)
+        n.opacity = alpha
+        n.constraints = [SCNBillboardConstraint()]
+    }
+
+    private func dust(_ hex: Int, rate: CGFloat, size: CGFloat, life: CGFloat, box b: (CGFloat, CGFloat, CGFloat), at p: SCNVector3,
+                      alpha: CGFloat, rise: Float, add: Bool) {
+        let s = SCNParticleSystem()
+        s.particleImage = VenueSet.softDot()
+        s.birthRate = rate
+        s.particleLifeSpan = life
+        s.particleLifeSpanVariation = life * 0.4
+        s.particleSize = size
+        s.particleSizeVariation = size * 0.6
+        s.particleColor = UIColor(hex: hex, alpha: alpha)
+        s.particleVelocity = 0.03
+        s.particleVelocityVariation = 0.04
+        s.spreadingAngle = 180
+        s.acceleration = SCNVector3(0, rise, 0)
+        s.emitterShape = SCNBox(width: b.0, height: b.1, length: b.2, chamferRadius: 0)
+        s.birthLocation = .volume
+        s.blendMode = add ? .additive : .alpha
+        s.isLightingEnabled = false
+        s.warmupDuration = 8
+        let fade = CAKeyframeAnimation()
+        fade.values = [0, 1, 1, 0]
+        fade.keyTimes = [0, 0.3, 0.7, 1]
+        fade.duration = CFTimeInterval(life)
+        s.propertyControllers = [.opacity: SCNParticlePropertyController(animation: fade)]
+        let n = SCNNode()
+        n.position = p
+        n.addParticleSystem(s)
+        root.addChildNode(n)
+    }
+
+    private func bottle(_ i: Int, _ d: inout Dice) -> SCNNode {
+        let glass = [0x3B1E08, 0x0F2E16, 0x6A3A0A, 0x8E5A18, 0x20343C, 0x5A0E12, 0xA88E4A][i % 7]
+        let r = d.range(0.030, 0.043), h = d.range(0.17, 0.25)
+        let prof: [(r: Float, y: Float)] = [(0, 0), (r, 0.002), (r, h * 0.62), (r * 0.86, h * 0.72), (r * 0.36, h * 0.84), (r * 0.32, h * 1.16), (r * 0.40, h * 1.17), (r * 0.40, h * 1.22), (0, h * 1.22)]
+        let m = Look.pbr(UIColor(hex: glass), 0.07, emission: UIColor(hex: glass), emit: 0.55)
+        let n = SCNNode(geometry: Look.geometry(Shape.lathe(prof, sides: 14), m))
+        let label = SCNNode(geometry: SCNCylinder(radius: CGFloat(r * 1.02), height: CGFloat(h * 0.26)))
+        label.geometry?.materials = [Look.pbr(UIColor(hex: [0xD9C9A2, 0x1A1512, 0xB99A4A, 0xE6E0D0][i % 4]), 0.8)]
+        label.position = SCNVector3(0, h * 0.32, 0)
+        n.addChildNode(label)
+        n.castsShadow = false
+        return n
+    }
+
+    /// 布のドレープ
+    private func drape(_ w: Float, _ h: Float, folds: Float, depth: Float, _ m: SCNMaterial) -> SCNNode {
+        let mesh = Shape.sheet(nx: Int(folds * 10), nz: 6) { u, v in
+            let a = u * folds * 2 * .pi
+            return V3((u - 0.5) * w, (0.5 - v) * h, (sin(a) + 0.3 * sin(a * 2.3 + 1)) * depth * (0.7 + 0.3 * v))
+        }
+        m.isDoubleSided = true
+        return SCNNode(geometry: Look.geometry(mesh, m))
+    }
+
+    private func picture(_ i: Int, _ w: CGFloat, _ h: CGFloat) -> SCNNode {
+        let img = Look.image("pic\(i)") {
+            Canvas.image(256, 256) { g in
+                let sets: [(Int, Int, Int)] = [(0x3B4A3A, 0xC79A54, 0x1E1712), (0x5B3A2A, 0xD8B98A, 0x20140F), (0x22344A, 0xB0C4CC, 0x141A22)]
+                let s = sets[i % 3]
+                g.vertical(0, 0, 256, 256, [(0, UIColor(hex: s.1)), (0.55, UIColor(hex: s.0)), (1, UIColor(hex: s.2))])
+                g.disc(176, 78, 24, UIColor(hex: 0xF1DDB0, alpha: 0.85))
+                g.poly([(0, 180), (60, 110), (110, 168), (160, 120), (256, 190), (256, 256), (0, 256)], UIColor(hex: s.2))
+            }
+        }
+        let n = SCNNode()
+        let f = SCNNode(geometry: box(w, h, 0.05, 0.012))
+        f.geometry?.materials = [Look.pbr(UIColor(hex: 0x8C6A2C), 0.38, metal: 0.85)]
+        let p = SCNNode(geometry: SCNPlane(width: w - 0.10, height: h - 0.10))
+        p.geometry?.materials = [Look.pbr(img, 0.5)]
+        p.position = SCNVector3(0, 0, 0.027)
+        n.addChildNode(f)
+        n.addChildNode(p)
+        return n
+    }
+
+    // MARK: 古びたバー
+
+    private func buildBar() {
+        let y0 = VenueSet.floorY
+        let brick = Look.pbr(tex("brick"), 0.9, normal: tex("brickN"), bump: 1, tile: (4, 2))
+        let panel = Look.pbr(tex("panel"), 0.42, tile: (8, 1))
+        let dark = Look.pbr(tex("panel"), 0.35, tile: (3, 1))
+        add(SCNPlane(width: 12, height: 10), Look.pbr(tex("floor"), 0.48, tile: (6, 5)), 0, y0, 0, rot: (-.pi / 2, 0, 0))
+        // 正面: カウンターとボトル棚
+        add(SCNPlane(width: 10, height: 3.6), brick, 0, y0 + 1.8, -3.55)
+        add(box(4.6, 1.02, 0.55, 0.02), panel, 0, y0 + 0.51, -2.50)
+        add(box(4.9, 0.07, 0.75, 0.03), Look.pbr(tex("panel"), 0.12, tile: (5, 1)), 0, y0 + 1.05, -2.47)
+        add(SCNCylinder(radius: 0.022, height: 4.6), Look.pbr(UIColor(hex: 0xB98A3A), 0.2, metal: 1), 0, y0 + 0.22, -2.12, rot: (0, 0, .pi / 2))
+        add(box(4.3, 2.2, 0.06), Look.pbr(UIColor(hex: 0x3A2A1C), 0.10, metal: 0.8), 0, y0 + 1.95, -3.50)
+        var d = Dice(5)
+        for s in 0..<3 {
+            let y = y0 + 1.22 + Float(s) * 0.44
+            add(box(4.3, 0.035, 0.24, 0.006), dark, 0, y, -3.36)
+            add(box(4.2, 0.012, 0.02), Look.glow(UIColor(hex: 0xFFB55E), 1.5), 0, y + 0.024, -3.46)
+            var x: Float = -2.02
+            while x < 2.02 {
+                if d.next() > 0.12 {
+                    let b = bottle(Int(d.next() * 28), &d)
+                    b.position = SCNVector3(x, y + 0.018, -3.34 + d.range(-0.03, 0.03))
+                    root.addChildNode(b)
+                }
+                x += d.range(0.10, 0.155)
+            }
+        }
+        for x in [Float(-2.25), 2.25] { add(box(0.16, 2.6, 0.32, 0.015), dark, x, y0 + 1.5, -3.38) }
+        add(box(4.8, 0.22, 0.40, 0.03), dark, 0, y0 + 2.70, -3.36)
+        // スツール
+        for k in 0..<4 {
+            let x = -1.6 + Float(k) * 1.05
+            add(SCNCylinder(radius: 0.17, height: 0.07), Look.pbr(UIColor(hex: 0x5A1A16), 0.45), x, y0 + 0.74, -1.98)
+            add(SCNCylinder(radius: 0.022, height: 0.7), Look.pbr(UIColor(hex: 0x8A6A34), 0.3, metal: 0.9), x, y0 + 0.36, -1.98)
+        }
+        // 左右の壁
+        for s in [Float(-1), 1] {
+            add(SCNPlane(width: 10, height: 3.6), brick, s * 3.3, y0 + 1.8, 0, rot: (0, -s * .pi / 2, 0))
+            add(box(0.05, 0.95, 10), panel, s * 3.27, y0 + 0.47, 0)
+            add(box(0.10, 0.06, 10, 0.01), dark, s * 3.25, y0 + 0.97, 0)
+        }
+        // ネオンサイン
+        let neon = Look.image("neon") {
+            Canvas.image(512, 256, opaque: false) { g in
+                for (w, a) in [(30, 0.10), (18, 0.18), (10, 0.35)] as [(CGFloat, CGFloat)] {
+                    g.line(UIBezierPath(roundedRect: CGRect(x: 30, y: 30, width: 452, height: 196), cornerRadius: 50), w, UIColor(hex: 0xFF3A5E, alpha: a))
+                }
+                g.line(UIBezierPath(roundedRect: CGRect(x: 30, y: 30, width: 452, height: 196), cornerRadius: 50), 6, UIColor(hex: 0xFFB0BE))
+                let f = Look.serif(118, .black)
+                for k in 1...4 { g.text("BAR", 256 + CGFloat(k), 128, f, UIColor(hex: 0x3AC8FF, alpha: 0.22)); g.text("BAR", 256 - CGFloat(k), 128, f, UIColor(hex: 0x3AC8FF, alpha: 0.22)) }
+                g.text("BAR", 256, 128, f, UIColor(hex: 0xC8F2FF))
+            }
+        }
+        let sign = add(SCNPlane(width: 1.15, height: 0.575), Look.glow(neon, 1.7, add: true), -3.18, y0 + 1.95, -1.7, rot: (0, .pi / 2 - 0.25, 0))
+        flicker(sign, 0.75)
+        halo(0xFF3A6A, 2.4, 0.28, -3.1, y0 + 1.95, -1.7)
+        for (i, z) in [Float(-2.7), -0.6].enumerated() {
+            let p = picture(i, 0.62, 0.5)
+            p.position = SCNVector3(-3.24, y0 + 1.75, z)
+            p.eulerAngles = SCNVector3(0, Float.pi / 2, 0)
+            root.addChildNode(p)
+        }
+        // 右: 雨の夜の窓
+        let win = Look.image("rain") {
+            Canvas.image(256, 256) { g in
+                g.vertical(0, 0, 256, 256, [(0, UIColor(hex: 0x0E1B2E)), (0.7, UIColor(hex: 0x1D3A56)), (1, UIColor(hex: 0x0B1622))])
+                var q = Dice(9)
+                for _ in 0..<16 {
+                    let c = [0xFFB45A, 0x6FC3FF, 0xFF6A6A, 0xFFE2A8][Int(q.next() * 4)]
+                    let r = CGFloat(q.range(10, 30)), x = CGFloat(q.range(0, 256)), y = CGFloat(q.range(110, 230))
+                    g.glow(x, y, r, [(0, UIColor(hex: c, alpha: 0.75)), (0.7, UIColor(hex: c, alpha: 0.45)), (1, UIColor(hex: c, alpha: 0))])
+                }
+                for _ in 0..<110 {
+                    let x = CGFloat(q.range(0, 256)), y = CGFloat(q.range(0, 256)), l = CGFloat(q.range(3, 18))
+                    g.stroke([(x, y), (x, y + l)], 1.2, UIColor(white: 1, alpha: CGFloat(q.range(0.10, 0.35))))
+                }
+            }
+        }
+        for z in [Float(-2.35), -0.95] {
+            add(SCNPlane(width: 1.15, height: 1.3), Look.glow(win, 0.9), 3.27, y0 + 1.85, z, rot: (0, -.pi / 2, 0))
+            for k in [Float(-0.6), 0, 0.6] { add(box(0.06, 1.4, 0.05), dark, 3.25, y0 + 1.85, z + k) }
+            for k in [Float(-0.68), 0, 0.68] { add(box(0.06, 0.05, 1.25), dark, 3.25, y0 + 1.85 + k, z) }
+        }
+        // 天井の梁と電球
+        add(SCNPlane(width: 12, height: 10), Look.pbr(tex("panel"), 0.9, tile: (6, 3)), 0, y0 + 3.3, 0, rot: (.pi / 2, 0, 0))
+        for z in [Float(-2.6), -1.3, 0.2] { add(box(7, 0.20, 0.16, 0.01), dark, 0, y0 + 3.1, z) }
+        for (x, y, z) in [(-1.7, 1.42, -2.0), (-0.6, 1.55, -2.3), (0.7, 1.50, -2.3), (1.8, 1.38, -2.0), (-2.5, 1.35, -0.9), (2.5, 1.4, -0.9)] as [(Float, Float, Float)] {
+            add(SCNCylinder(radius: 0.004, height: CGFloat(2.5 - y)), Look.pbr(UIColor(hex: 0x0A0908), 0.8), x, y + (2.5 - y) / 2 + 0.05, z)
+            add(SCNCylinder(radius: 0.017, height: 0.05), Look.pbr(UIColor(hex: 0x9A7432), 0.3, metal: 1), x, y + 0.055, z)
+            add(SCNSphere(radius: 0.036), Look.glow(UIColor(hex: 0xFFC575), 2.2), x, y, z)
+            halo(0xFFA040, 0.55, 0.5, x, y, z)
+        }
+        // 卓上のランプ
+        let shade: [(r: Float, y: Float)] = [(0.30, 0), (0.29, 0.05), (0.18, 0.16), (0.05, 0.22), (0.035, 0.30)]
+        let sm = Look.pbr(UIColor(hex: 0x12382A), 0.25)
+        sm.isDoubleSided = true
+        add(Look.geometry(Shape.lathe(shade, sides: 32), sm), sm, 0, 1.42, 0)
+        lightCone(0xFFC98A, top: 0.24, bottom: 1.05, height: 1.45, y: 0.72, alpha: 0.10)
+
+        keyLight(0xFFD09A, 1750, 0, 1.85, 0.12, inner: 45, outer: 105)
+        omni(0xFFC48A, 520, 0, 0.95, 1.35, reach: 4)
+        omni(0xFF8A3A, 900, 0, 1.0, -2.6, reach: 4.2)
+        omni(0xFF3A6A, 900, -2.6, 1.1, -1.5, reach: 4.0)
+        omni(0x5AA8FF, 900, 2.7, 1.1, -1.5, reach: 4.0)
+        dust(0xBFA58A, rate: 5, size: 0.55, life: 12, box: (4.5, 1.2, 3), at: SCNVector3(0, 0.7, -1.4), alpha: 0.045, rise: 0.003, add: false)
+        dust(0xFFDCA8, rate: 16, size: 0.006, life: 9, box: (2.2, 1.3, 2), at: SCNVector3(0, 0.7, 0), alpha: 0.6, rise: 0.001, add: true)
+    }
+
+    private func lightCone(_ hex: Int, top: Float, bottom: Float, height: Float, y: Float, alpha: CGFloat) {
+        let img = Look.image("cone") {
+            Canvas.image(16, 128, opaque: false) { g in
+                g.vertical(0, 0, 16, 128, [(0, UIColor(white: 1, alpha: 0)), (1, UIColor(white: 1, alpha: 1))])
+            }
+        }
+        let m = Look.glow(img, 1, add: true, twoSided: true)
+        m.multiply.contents = UIColor(hex: hex)
+        let n = add(Look.geometry(Shape.lathe([(bottom, 0), (top, height)], sides: 40), m), m, 0, y - height / 2, 0)
+        n.opacity = alpha
+        n.renderingOrder = 400
+    }
+
+    // MARK: カジノVIPルーム
+
+    private func buildCasino() {
+        let y0 = VenueSet.floorY
+        let gold = Look.pbr(UIColor(hex: 0xD9A84A), 0.22, metal: 1)
+        let velvet = { Look.pbr(UIColor(hex: 0x6A0A18), 0.78) }
+        let panel = Look.pbr(tex("panel"), 0.22, tile: (4, 1))
+        let marble = Look.pbr(tex("marble"), 0.10, tile: (1, 2))
+        add(SCNPlane(width: 12, height: 10), Look.pbr(tex("floor"), 0.92, tile: (9, 7.5)), 0, y0, 0, rot: (-.pi / 2, 0, 0))
+        // 正面: 夜景の大窓
+        let city = Look.image("city") {
+            Canvas.image(1024, 512) { g in
+                g.vertical(0, 0, 1024, 512, [(0, UIColor(hex: 0x050817)), (0.55, UIColor(hex: 0x1A1F45)), (0.8, UIColor(hex: 0x5A3550)), (1, UIColor(hex: 0x2A1A2C))])
+                var q = Dice(21)
+                for layer in 0..<3 {
+                    let tone = [0x1C2142, 0x121530, 0x0A0C1C][layer]
+                    var x: CGFloat = -20
+                    while x < 1040 {
+                        let w = CGFloat(q.range(34, 92)), h = CGFloat(q.range(90, 330)) * (layer == 2 ? 0.72 : 1)
+                        g.rect(x, 512 - h, w, h, UIColor(hex: tone))
+                        if q.next() > 0.7 { g.rect(x + w / 2 - 1.5, 512 - h - 34, 3, 34, UIColor(hex: tone)); g.disc(x + w / 2, 512 - h - 34, 3, UIColor(hex: 0xFF4A4A)) }
+                        var wy = 512 - h + 8
+                        while wy < 506 {
+                            var wx = x + 5
+                            while wx < x + w - 7 {
+                                if q.next() > 0.52 {
+                                    let c = [0xFFD890, 0xFFC060, 0xE8F0FF, 0xFFE9C0, 0x8FC8FF][Int(q.next() * 5)]
+                                    g.rect(wx, wy, 5, 6, UIColor(hex: c, alpha: CGFloat(q.range(0.35, 1)) * (0.5 + 0.25 * CGFloat(layer))))
+                                }
+                                wx += 10
+                            }
+                            wy += 13
+                        }
+                        x += w + CGFloat(q.range(-6, 16))
+                    }
+                }
+            }
+        }
+        add(SCNPlane(width: 5.0, height: 2.5), Look.glow(city, 1.25), 0, y0 + 1.80, -3.9)
+        for k in 0..<5 { add(box(0.05, 2.7, 0.06), gold, -2.1 + Float(k) * 1.05, y0 + 1.75, -3.55) }
+        add(box(5.4, 0.06, 0.08), gold, 0, y0 + 0.62, -3.55)
+        add(box(5.4, 0.62, 0.20, 0.01), panel, 0, y0 + 0.31, -3.55)
+        for s in [Float(-1), 1] {
+            let c = drape(1.15, 3.1, folds: 7, depth: 0.075, velvet())
+            c.position = SCNVector3(s * 2.15, y0 + 1.6, -3.32)
+            root.addChildNode(c)
+            add(SCNTorus(ringRadius: 0.30, pipeRadius: 0.022), gold, s * 2.25, y0 + 1.15, -3.28, rot: (0.2, 0, s * 0.35))
+            // 大理石の柱
+            for z in [Float(-3.05), -0.9] {
+                add(SCNCylinder(radius: 0.19, height: 3.2), marble, s * 3.0, y0 + 1.6, z)
+                add(SCNCylinder(radius: 0.25, height: 0.14), gold, s * 3.0, y0 + 0.07, z)
+                add(SCNTorus(ringRadius: 0.20, pipeRadius: 0.035), gold, s * 3.0, y0 + 2.75, z)
+                add(SCNTorus(ringRadius: 0.20, pipeRadius: 0.028), gold, s * 3.0, y0 + 0.20, z)
+            }
+            // 側壁
+            add(SCNPlane(width: 10, height: 3.6), panel, s * 3.5, y0 + 1.8, 0, rot: (0, -s * .pi / 2, 0))
+            for z in [Float(-2.0), 0.2] {
+                let c2 = drape(1.5, 2.9, folds: 8, depth: 0.06, velvet())
+                c2.position = SCNVector3(s * 3.36, y0 + 1.6, z)
+                c2.eulerAngles = SCNVector3(0, -s * .pi / 2, 0)
+                root.addChildNode(c2)
+            }
+            let p = picture(s < 0 ? 1 : 2, 0.8, 0.62)
+            p.position = SCNVector3(s * 3.22, y0 + 1.85, -2.0)
+            p.eulerAngles = SCNVector3(0, -s * .pi / 2, 0)
+            root.addChildNode(p)
+            // 壁付けの灯り
+            for z in [Float(-2.72), -1.28] {
+                add(SCNCylinder(radius: 0.045, height: 0.20), Look.glow(UIColor(hex: 0xFFDFA8), 1.9), s * 3.15, y0 + 1.95, z)
+                add(SCNCylinder(radius: 0.055, height: 0.03), gold, s * 3.15, y0 + 1.84, z)
+                halo(0xFFB860, 0.9, 0.45, s * 3.1, y0 + 1.95, z)
+            }
+        }
+        add(SCNPlane(width: 12, height: 10), Look.pbr(UIColor(hex: 0x1E1210), 0.6), 0, y0 + 3.3, 0, rot: (.pi / 2, 0, 0))
+        // シャンデリア
+        for (cx, cz, sc) in [(-1.35, -2.4, 0.8), (1.35, -2.4, 0.8), (0, 0.05, 1.15)] as [(Float, Float, Float)] {
+            let ch = SCNNode()
+            ch.position = SCNVector3(cx, sc > 1 ? 1.62 : 1.36, cz)
+            ch.scale = SCNVector3(sc, sc, sc)
+            root.addChildNode(ch)
+            let crystal = Look.pbr(UIColor(hex: 0xFFF4DC), 0.04, metal: 0.2, emission: UIColor(hex: 0xFFD79A), emit: 0.9)
+            for (r, y, n) in [(0.34, 0.0, 16), (0.24, 0.14, 12), (0.13, 0.26, 8)] as [(Float, Float, Int)] {
+                add(SCNTorus(ringRadius: CGFloat(r), pipeRadius: 0.011), gold, 0, y, 0, to: ch)
+                for k in 0..<n {
+                    let a = Float(k) / Float(n) * 2 * .pi
+                    add(SCNSphere(radius: 0.016), crystal, cos(a) * r, y - 0.045, sin(a) * r, to: ch)
+                    add(SCNSphere(radius: 0.011), crystal, cos(a) * r, y - 0.082, sin(a) * r, to: ch)
+                    if k % 2 == 0 { add(SCNCapsule(capRadius: 0.011, height: 0.06), Look.glow(UIColor(hex: 0xFFE2AE), 2.4), cos(a) * r, y + 0.045, sin(a) * r, to: ch) }
+                }
+            }
+            add(SCNCylinder(radius: 0.012, height: 1.1), gold, 0, 0.65, 0, to: ch)
+            halo(0xFFC878, 1.5 * CGFloat(sc), 0.45, cx, sc > 1 ? 1.7 : 1.42, cz)
+        }
+        // 奥のルーレット卓
+        add(SCNCylinder(radius: 0.42, height: 0.10), panel, -1.55, 0.02, -2.75)
+        add(SCNCylinder(radius: 0.34, height: 0.03), gold, -1.55, 0.09, -2.75)
+        add(SCNCylinder(radius: 0.16, height: 0.80), panel, -1.55, -0.40, -2.75)
+
+        keyLight(0xFFE2B8, 1700, 0, 1.95, 0.15, inner: 50, outer: 110)
+        omni(0xFFDDB4, 560, 0, 1.0, 1.35, reach: 4)
+        omni(0xFFB050, 850, -2.4, 1.2, -1.9, reach: 4)
+        omni(0xFFB050, 850, 2.4, 1.2, -1.9, reach: 4)
+        omni(0x7A86FF, 700, 0, 1.3, -3.0, reach: 4)
+        dust(0xFFE2B0, rate: 9, size: 0.005, life: 9, box: (2.4, 1.3, 2), at: SCNVector3(0, 0.8, 0), alpha: 0.5, rise: 0.001, add: true)
+    }
+
+    // MARK: リゾート地の海辺
+
+    private func scroll(_ p: SCNMaterialProperty, _ sx: Float, _ sy: Float, dx: Float, dy: Float, _ sec: Double) {
+        let a = SCNMatrix4MakeScale(sx, sy, 1)
+        var b = a
+        b.m41 = dx
+        b.m42 = dy
+        let anim = CABasicAnimation(keyPath: "contentsTransform")
+        anim.fromValue = NSValue(scnMatrix4: a)
+        anim.toValue = NSValue(scnMatrix4: b)
+        anim.duration = sec
+        anim.repeatCount = .infinity
+        p.addAnimation(anim, forKey: "scroll")
+    }
+
+    private func palm(_ x: Float, _ z: Float, _ h: Float, lean: Float, seed: Int) {
+        var d = Dice(seed)
+        let y0 = VenueSet.floorY
+        let trunk = Look.pbr(UIColor(hex: 0x5A4330), 0.95)
+        let pts = (0...16).map { i -> V3 in
+            let t = Float(i) / 16
+            return V3(x + lean * t * t, y0 - 0.1 + h * t, z + lean * 0.2 * t)
+        }
+        let mesh = Shape.tube(pts, radius: { (0.10 - 0.045 * $0) * (1 + 0.10 * abs(sin($0 * 60))) }, sides: 10)
+        add(Look.geometry(mesh, trunk), trunk, 0, 0, 0)
+        let leafImg = Look.image("frond") {
+            Canvas.image(512, 128, opaque: false) { g in
+                for k in 0..<62 {
+                    let u = CGFloat(k) / 62, x = 14 + u * 480, len = 58 * sin(.pi * min(1, u * 0.86 + 0.14)) + 5
+                    for s in [CGFloat(-1), 1] {
+                        g.poly([(x - 4, 64), (x + 5, 64), (x + 34, 64 + s * len)], UIColor(hex: k % 2 == 0 ? 0x2E4E22 : 0x3E6229))
+                    }
+                }
+                g.stroke([(4, 64), (504, 64)], 5, UIColor(hex: 0x6B7A35))
+            }
+        }
+        let lm = Look.pbr(leafImg, 0.6)
+        lm.isDoubleSided = true
+        lm.blendMode = .alpha
+        let top = pts[16]
+        for k in 0..<13 {
+            let a = Float(k) / 13 * 2 * .pi + d.range(-0.2, 0.2), len = d.range(1.0, 1.4), up = d.range(0.05, 0.6), droop = d.range(0.9, 1.35)
+            let leaf = Shape.sheet(nx: 12, nz: 2) { u, v in
+                let w = (v - 0.5) * 0.44, r = u * len
+                return V3(r, up * u * 1.2 - droop * u * u - abs(v - 0.5) * 0.18, w)
+            }
+            let n = add(Look.geometry(leaf, lm), lm, top.x, top.y, top.z, rot: (0, a, 0))
+            n.runAction(.repeatForever(.sequence([.rotateBy(x: 0, y: 0, z: 0.05, duration: 2.2), .rotateBy(x: 0, y: 0, z: -0.05, duration: 2.6)])))
+        }
+    }
+
+    private func buildBeach() {
+        let y0 = VenueSet.floorY
+        // 空のドーム(太陽は正面 -z)
+        let dome = Shape.sheet(nx: 48, nz: 24) { u, v in
+            let a = (u - 0.5) * 2 * Float.pi, e = (0.5 - v) * Float.pi * 0.998
+            return V3(sin(a) * cos(e), sin(e), -cos(a) * cos(e)) * 60
+        }
+        var sky = dome
+        for i in 0..<sky.count { sky.uv[i * 2 + 1] = 0.5 - 0.5 * sky.pos[i * 3 + 1] / 60 }
+        let sm = Look.glow(tex("sky"), 1, twoSided: true)
+        sm.writesToDepthBuffer = false
+        let sn = add(Look.geometry(sky, sm), sm, 0, 0, 0)
+        sn.renderingOrder = -100
+        // 太陽
+        let sun = Look.glow(UIColor(hex: 0xFFF0C0), 2.0)
+        add(SCNPlane(width: 4.6, height: 4.6), sun, 0, 3.4, -57).geometry.map { ($0 as? SCNPlane)?.cornerRadius = 2.3 }
+        halo(0xFFB860, 34, 0.75, 0, 3.4, -56)
+        // 島影
+        for (x, w, h) in [(-22, 15, 2.6), (-31, 12, 3.6), (27, 18, 2.2)] as [(Float, Float, Float)] {
+            let m = Shape.sheet(nx: 24, nz: 1) { u, v in
+                V3((u - 0.5) * w, (1 - v) * h * sin(.pi * u) * (0.7 + 0.5 * Noise.value(u * 7, x, seed: 3)), 0)
+            }
+            let im = Look.glow(UIColor(hex: 0x4A3358), 1, twoSided: true)
+            add(Look.geometry(m, im), im, x, y0 - 0.1, -52)
+        }
+        // 海
+        let water = Look.pbr(UIColor(hex: 0x123F52), 0.13, normal: tex("water"), bump: 0.55, normalTile: (34, 26))
+        add(SCNPlane(width: 120, height: 56), water, 0, y0 - 0.06, -31.4, rot: (-.pi / 2, 0, 0))
+        scroll(water.normal, 34, 26, dx: 0.4, dy: 1, 14)
+        // 太陽の照り返し
+        let glint = Look.image("glint") {
+            Canvas.image(256, 512, opaque: false) { g in
+                var q = Dice(33)
+                for _ in 0..<1150 {
+                    let y = CGFloat(q.next()) * 512
+                    let spread = 24 + (y / 512) * 84
+                    let x = 128 + CGFloat(q.range(-1, 1) * q.range(0.2, 1)) * spread
+                    let w = CGFloat(q.range(4, 20)) * (0.5 + y / 512)
+                    let edge = 1 - abs(x - 128) / 112
+                    g.shape(UIBezierPath(ovalIn: CGRect(x: x - w / 2, y: y, width: w, height: 1.4 + y / 256)), UIColor(hex: 0xFFD08A, alpha: max(0.05, 0.62 * edge * (1 - y / 700))))
+                }
+            }
+        }
+        let gn = add(SCNPlane(width: 11, height: 50), Look.glow(glint, 1.2, add: true), 0, y0 - 0.05, -29.5, rot: (-.pi / 2, 0, 0))
+        gn.runAction(.repeatForever(.sequence([.fadeOpacity(to: 0.72, duration: 1.4), .fadeOpacity(to: 1, duration: 1.7)])))
+        // 砂浜(手前へゆるく上る)
+        let sand = Shape.sheet(nx: 40, nz: 28, uvScale: 1) { u, v in
+            let x = (u - 0.5) * 26, z = -5.2 + v * 13
+            let wet = smooth(-5.2, -2.6, z)
+            return V3(x, y0 - 0.16 + wet * 0.13 + (Noise.value(x * 0.8 + 50, z * 0.8 + 50, seed: 4) - 0.5) * 0.09 * wet * smooth(0.9, 2.2, abs(x) + abs(z) * 0.4), z)
+        }
+        let sandM = Look.pbr(tex("sand"), 0.95, normal: tex("sandN"), bump: 0.8, tile: (13, 7))
+        add(Look.geometry(sand, sandM), sandM, 0, 0, 0)
+        // 波打ち際
+        let foam = Look.image("foam") {
+            Canvas.image(1024, 128, opaque: false) { g in
+                var q = Dice(41)
+                for _ in 0..<1500 {
+                    let x = CGFloat(q.next()) * 1024
+                    let line = 88 + 16 * sin(x / 1024 * 6 * .pi) + 9 * sin(x / 1024 * 22 * .pi)
+                    let back = CGFloat(q.next() * q.next())
+                    let r = CGFloat(q.range(1.5, 6)) * (1 - back * 0.6)
+                    g.disc(x, line - back * 78, r, UIColor(hex: 0xFFEBDD, alpha: 0.50 * (1 - back)))
+                }
+            }
+        }
+        for (k, z) in [Float(-3.95), -4.7, -6.3].enumerated() {
+            let fm = Look.pbr(foam, 0.7)
+            fm.blendMode = .alpha
+            fm.writesToDepthBuffer = false
+            let n = add(SCNPlane(width: 26, height: 1.5), fm, Float(k) * 1.3 - 1, y0 - 0.045 + Float(k) * 0.006, z, rot: (-.pi / 2 + 0.03, 0, 0))
+            let t = 3.4 + Double(k) * 0.7
+            let go = SCNAction.moveBy(x: 0.1, y: 0.015, z: 0.55, duration: t), back = SCNAction.moveBy(x: -0.1, y: -0.015, z: -0.55, duration: t * 1.2)
+            go.timingMode = .easeInEaseOut
+            back.timingMode = .easeInEaseOut
+            n.runAction(.repeatForever(.sequence([.group([go, .fadeOpacity(to: 1, duration: t)]), .group([back, .fadeOpacity(to: 0.45, duration: t * 1.2)])])))
+        }
+        // 円形デッキ
+        add(SCNCylinder(radius: 2.05, height: 0.10), Look.pbr(tex("deck"), 0.7, tile: (3, 3)), 0, y0 - 0.02, 0.1)
+        // ヤシの木
+        palm(-3.0, -2.5, 3.3, lean: 0.8, seed: 3)
+        palm(-4.4, -3.4, 4.2, lean: 1.2, seed: 8)
+        palm(3.4, -2.8, 3.6, lean: -0.8, seed: 5)
+        palm(5.2, -4.0, 4.4, lean: 0.7, seed: 12)
+        // 支柱とストリングライト
+        let post = Look.pbr(UIColor(hex: 0x4A3322), 0.85)
+        let posts = [V3(-2.1, 1.28, -1.55), V3(2.1, 1.28, -1.55), V3(2.3, 1.34, 1.5), V3(-2.3, 1.34, 1.5)]
+        for p in posts { add(SCNCylinder(radius: 0.032, height: CGFloat(p.y - y0)), post, p.x, (p.y + y0) / 2, p.z) }
+        for (a, b) in [(posts[0], posts[1]), (posts[0], posts[3]), (posts[1], posts[2])] {
+            let pts = (0...22).map { i -> V3 in
+                let t = Float(i) / 22
+                return mixv(a, b, t) + V3(0, -0.24 * 4 * t * (1 - t), 0)
+            }
+            let wire = Look.pbr(UIColor(hex: 0x14100C), 0.8)
+            add(Look.geometry(Shape.tube(pts, radius: { _ in 0.005 }, sides: 5), wire), wire, 0, 0, 0)
+            for i in stride(from: 1, to: 22, by: 2) {
+                add(SCNSphere(radius: 0.027), Look.glow(UIColor(hex: 0xFFD08A), 2.1), pts[i].x, pts[i].y - 0.04, pts[i].z)
+                halo(0xFFA850, 0.32, 0.5, pts[i].x, pts[i].y - 0.04, pts[i].z)
+            }
+        }
+        // たいまつ
+        for (x, z) in [(-1.75, -2.3), (1.75, -2.3)] as [(Float, Float)] {
+            add(SCNCylinder(radius: 0.022, height: 1.25), post, x, y0 + 0.62, z)
+            add(SCNCone(topRadius: 0.065, bottomRadius: 0.03, height: 0.16), Look.pbr(UIColor(hex: 0x7A5A30), 0.9), x, y0 + 1.30, z)
+            let f = add(SCNSphere(radius: 0.045), Look.glow(UIColor(hex: 0xFFB040), 2.6), x, y0 + 1.44, z)
+            f.scale = SCNVector3(0.8, 1.9, 0.8)
+            flicker(f, 0.7)
+            halo(0xFF8A30, 0.95, 0.75, x, y0 + 1.46, z)
+        }
+        // 奥のパラソルとデッキチェア
+        for (x, c) in [(-3.1, 0xE9E0CC), (3.0, 0xB6402E)] as [(Float, Int)] {
+            add(SCNCylinder(radius: 0.022, height: 1.9), post, x, y0 + 0.95, -1.2)
+            let um = Look.pbr(UIColor(hex: c), 0.85)
+            um.isDoubleSided = true
+            add(Look.geometry(Shape.lathe([(0.95, 0), (0.55, 0.20), (0, 0.32)], sides: 8), um), um, x, y0 + 1.65, -1.2)
+            add(box(0.55, 0.06, 1.2, 0.02), Look.pbr(UIColor(hex: 0xEDE4D2), 0.9), x + 0.1, y0 + 0.28, -1.1, rot: (0, 0.3, 0))
+        }
+
+        let l = SCNLight()
+        l.type = .directional
+        l.color = UIColor(hex: 0xFF9A52)
+        l.intensity = 1500
+        let ln = SCNNode()
+        ln.light = l
+        ln.position = SCNVector3(0, 1.5, -10)
+        ln.look(at: SCNVector3(0, 0.1, 0))
+        root.addChildNode(ln)
+        keyLight(0xFFD8A8, 1250, 0.3, 1.95, 0.7, inner: 55, outer: 120)
+        omni(0xFFD9B8, 560, 0, 0.95, 1.5, reach: 4.5)
+        omni(0xFF8A3A, 600, -1.75, 0.75, -2.2, reach: 3)
+        omni(0xFF8A3A, 600, 1.75, 0.75, -2.2, reach: 3)
+        dust(0xFFD9A0, rate: 6, size: 0.006, life: 9, box: (4, 1.2, 3), at: SCNVector3(0, 0.5, -0.8), alpha: 0.6, rise: 0.002, add: true)
+    }
+}
+
+// MARK: - 9. 対戦データ(端末間でやりとりする形)
+
+nonisolated struct PlayerInfo: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var name: String
+    var animal: Animal
+    var isCPU = false
+    var connected = true
+}
+
+nonisolated struct RoomRules: Codable, Equatable, Sendable {
+    var startChips = 2000
+    var venue: Venue = .bar
+    var level: CPULevel = .normal
+    var blindUpEvery = 10       // 0 = 上げない
+    var turnSeconds = 30        // 0 = 無制限
+
+    static let chipRange = 500...10000
+
+    func blinds(hand: Int) -> (small: Int, big: Int) {
+        let base = max(10, startChips / 50 / 10 * 10)
+        let steps = [1.0, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128]
+        let lv = blindUpEvery > 0 ? min(steps.count - 1, (hand - 1) / blindUpEvery) : 0
+        let big = max(10, Int(Double(base) * steps[lv]) / 10 * 10)
+        return (big / 2, big)
+    }
+}
+
+nonisolated enum ActKind: String, Codable, Sendable {
+    case fold = "フォールド", check = "チェック", call = "コール", bet = "ベット", raise = "レイズ", allIn = "オールイン"
+}
+
+nonisolated enum TableEvent: Codable, Equatable, Sendable {
+    case sync
+    case deal
+    case turn
+    case action(seat: Int, kind: ActKind, amount: Int)
+    case collect
+    case street
+    case reveal
+    case award([PotShare])
+    case handEnd
+    case gameOver
+}
+
+nonisolated struct SeatView: Codable, Equatable, Identifiable, Sendable {
+    var id: Int                 // 席番号
+    var player: PlayerInfo
+    var chips: Int
+    var bet: Int
+    var hasCards: Bool
+    var folded: Bool
+    var allIn: Bool
+    var out: Bool
+    var last: ActKind?
+    var revealed: [Card] = []   // ショーダウンで公開された手札だけが入る
+    var handName: String?
+}
+
+/// 1人分の視点で切り出した卓の状態。他人の手札は決して含めない。
+nonisolated struct Snapshot: Codable, Equatable, Sendable {
+    var seq = 0
+    var event: TableEvent = .sync
+    var hand = 0
+    var small = 0
+    var big = 0
+    var street: Street = .preflop
+    var dealer = 0
+    var toAct: Int?
+    var secondsLeft: Double?
+    var board: [Card] = []
+    var pot = 0
+    var seats: [SeatView] = []
+    var mySeat = 0
+    var myHole: [Card] = []
+    var legal: LegalActions?
+    var ranking: [String] = []  // 1位から
+    var rules = RoomRules()
+
+    var me: SeatView? { seats.indices.contains(mySeat) ? seats[mySeat] : nil }
+}
+
+nonisolated enum UpMessage: Codable, Sendable {
+    case hello(version: Int, token: String, name: String, animal: Animal)
+    case profile(name: String, animal: Animal)
+    case act(turn: Int, action: PlayerAction)
+    case ping
+    case bye
+}
+
+nonisolated enum DownMessage: Codable, Sendable {
+    case lobby(players: [PlayerInfo], rules: RoomRules, you: String)
+    case table(Snapshot)
+    case refused(String)
+    case closed
+}
+
+// MARK: - 10. 通信(同じWi-Fi / テザリング内で直接つなぐ)
+
+/// 部屋コード = ホストのIPアドレス+ポート番号を7文字に変換したもの
+nonisolated enum RoomCode {
+    static let version = 1
+    private static let abc = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+    private static let basePort: UInt16 = 47810
+    private static let mask: UInt64 = 0x2D5A6B3C9
+
+    static func port(_ i: Int) -> UInt16 { basePort + UInt16(i & 7) }
+
+    static func encode(ip: String, portIndex: Int) -> String? {
+        let p = ip.split(separator: ".").compactMap { UInt64($0) }
+        guard p.count == 4, p.allSatisfy({ $0 < 256 }) else { return nil }
+        var v = ((p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]) << 3 | UInt64(portIndex & 7)) ^ mask
+        var s: [Character] = []
+        for _ in 0..<7 { s.append(abc[Int(v & 31)]); v >>= 5 }
+        return String(s)
+    }
+
+    static func decode(_ code: String) -> (ip: String, port: UInt16)? {
+        let c = code.uppercased().filter { abc.contains($0) }
+        guard c.count == 7 else { return nil }
+        var v: UInt64 = 0
+        for ch in c.reversed() { v = v << 5 | UInt64(abc.firstIndex(of: ch) ?? 0) }
+        v ^= mask
+        let ip = v >> 3
+        return ("\(ip >> 24 & 255).\(ip >> 16 & 255).\(ip >> 8 & 255).\(ip & 255)", port(Int(v & 7)))
+    }
+
+    static func localIP() -> String? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return nil }
+        defer { freeifaddrs(list) }
+        var found: [String: String] = [:]
+        var cur = list
+        while let p = cur {
+            defer { cur = p.pointee.ifa_next }
+            guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: p.pointee.ifa_name)
+            var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+            found[name] = String(decoding: bytes, as: UTF8.self)
+        }
+        // Wi-Fi → テザリングの親機 の順
+        return found["en0"] ?? found["bridge100"] ?? found.first { $0.key.hasPrefix("bridge") }?.value
+    }
+}
+
+/// 長さ付きJSONを送受信する1本の接続
+@MainActor
+final class Link {
+    let connection: NWConnection
+    var onData: ((Data) -> Void)?
+    var onReady: (() -> Void)?
+    var onWaiting: (() -> Void)?
+    var onClose: (() -> Void)?
+    var lastHeard = Date()
+    private var buffer = Data()
+    private var closed = false
+
+    init(_ c: NWConnection) { connection = c }
+
+    static func parameters() -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 5
+        return NWParameters(tls: nil, tcp: tcp)
+    }
+
+    func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                switch state {
+                case .ready: self.lastHeard = Date(); self.onReady?(); self.receive()
+                case .waiting: self.onWaiting?()
+                case .failed, .cancelled: self.finish()
+                default: break
+                }
+            }
+        }
+        connection.start(queue: .main)
+    }
+
+    private func receive() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, error in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let data { self.lastHeard = Date(); self.buffer.append(data); self.drain() }
+                if done || error != nil { self.finish() } else if !self.closed { self.receive() }
+            }
+        }
+    }
+
+    private func drain() {
+        while buffer.count >= 4 {
+            let n = buffer.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+            guard n > 0, n < 262_144 else { finish(); return }
+            guard buffer.count >= 4 + n else { return }
+            let body = Data(buffer.dropFirst(4).prefix(n))
+            buffer = Data(buffer.dropFirst(4 + n))
+            onData?(body)
+        }
+    }
+
+    func send<T: Encodable>(_ v: T, then: (@Sendable () -> Void)? = nil) {
+        guard !closed, let body = try? JSONEncoder().encode(v) else { return }
+        let n = UInt32(body.count)
+        var d = Data([UInt8(n >> 24 & 255), UInt8(n >> 16 & 255), UInt8(n >> 8 & 255), UInt8(n & 255)])
+        d.append(body)
+        connection.send(content: d, completion: .contentProcessed { _ in then?() })
+    }
+
+    /// 最後のメッセージを送り切ってから閉じる
+    func sendAndClose<T: Encodable>(_ v: T) {
+        let c = connection
+        send(v) { c.cancel() }
+    }
+
+    func finish() {
+        guard !closed else { return }
+        closed = true
+        connection.cancel()
+        onClose?()
+        onData = nil; onReady = nil; onClose = nil; onWaiting = nil
+    }
+}
+
+// MARK: - 11. 進行役(ホスト)と参加者
+
+@MainActor
+final class GameHub: ObservableObject {
+    enum Screen { case title, join, lobby, table }
+    enum Role { case solo, host, guest }
+
+    @Published var screen: Screen = .title
+    @Published var role: Role = .solo
+    @Published var myName: String { didSet { UserDefaults.standard.set(myName, forKey: "name"); profileChanged() } }
+    @Published var myAnimal: Animal { didSet { UserDefaults.standard.set(myAnimal.rawValue, forKey: "animal"); profileChanged() } }
+    @Published var players: [PlayerInfo] = []
+    @Published var rules = RoomRules() { didSet { if role != .guest { saveRules(); broadcastLobby() } } }
+    @Published var roomCode: String?
+    @Published var notice: String?
+    @Published var connecting = false
+    @Published var reconnecting = false
+    @Published var snapshot: Snapshot?
+    @Published var deadline: Date?
+
+    static let maxPlayers = 6
+    /// 卓の演出担当へ渡す
+    var onSnapshot: ((Snapshot) -> Void)?
+
+    private(set) var myID = UUID().uuidString
+    private let token: String
+
+    // ホスト用
+    private var listener: NWListener?
+    private var portIndex = 0
+    private var links: [String: Link] = [:]         // playerID → 接続
+    private var tokens: [String: String] = [:]      // token → playerID
+    private var lobbyLinks: [ObjectIdentifier: Link] = [:]
+    private var gameTask: Task<Void, Never>?
+    private var pending: (turn: Int, action: PlayerAction)?
+    private var turnID = 0
+    private var seq = 0
+    private var last: [Int: ActKind] = [:]
+    private var collected = false
+    private var revealed = false
+    private var ranking: [String] = []
+    private var handNo = 0
+    private var engine: HoldemEngine?
+    private var currentDeadline: Date?
+    private var gamePlayers: [PlayerInfo] = []
+    // 参加者用
+    private var uplink: Link?
+    private var hostAddress: (ip: String, port: UInt16)?
+    private var retryTask: Task<Void, Never>?
+    private var pulse: Task<Void, Never>?
+
+    init() {
+        let d = UserDefaults.standard
+        if let t = d.string(forKey: "token") { token = t } else {
+            token = UUID().uuidString
+            d.set(token, forKey: "token")
+        }
+        myAnimal = Animal(rawValue: d.object(forKey: "animal") as? Int ?? 1) ?? .fox
+        myName = d.string(forKey: "name") ?? "プレイヤー"
+        if let data = d.data(forKey: "rules"), let r = try? JSONDecoder().decode(RoomRules.self, from: data) { rules = r }
+        startPulse()
+    }
+
+    private func saveRules() {
+        if let d = try? JSONEncoder().encode(rules) { UserDefaults.standard.set(d, forKey: "rules") }
+    }
+
+    static func clean(_ s: String) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines).filter { !$0.isNewline }
+        return t.isEmpty ? "プレイヤー" : String(t.prefix(10))
+    }
+
+    private func meInfo() -> PlayerInfo { PlayerInfo(id: myID, name: GameHub.clean(myName), animal: myAnimal) }
+
+    // MARK: 部屋
+
+    func openSolo() {
+        role = .solo
+        players = [meInfo()]
+        for _ in 0..<3 { addCPU() }
+        roomCode = nil
+        screen = .lobby
+    }
+
+    func openRoom() {
+        role = .host
+        players = [meInfo()]
+        screen = .lobby
+        startListening()
+    }
+
+    func addCPU() {
+        guard role != .guest, players.count < GameHub.maxPlayers else { return }
+        let used = Set(players.map(\.animal))
+        let a = Animal.allCases.filter { !used.contains($0) }.randomElement() ?? .bear
+        players.append(PlayerInfo(id: UUID().uuidString, name: a.nickname, animal: a, isCPU: true))
+        broadcastLobby()
+    }
+
+    func remove(_ id: String) {
+        guard role != .guest, id != myID else { return }
+        links[id]?.sendAndClose(DownMessage.refused("ホストによって退室になりました"))
+        links[id] = nil
+        tokens = tokens.filter { $0.value != id }
+        players.removeAll { $0.id == id }
+        broadcastLobby()
+    }
+
+    private func profileChanged() {
+        if let i = players.firstIndex(where: { $0.id == myID }), screen == .lobby {
+            players[i].name = GameHub.clean(myName)
+            players[i].animal = myAnimal
+        }
+        guard screen == .lobby else { return }
+        if role == .guest { uplink?.send(UpMessage.profile(name: GameHub.clean(myName), animal: myAnimal)) }
+        else { avoidTwins(); broadcastLobby() }
+    }
+
+    /// 人間と同じ動物のCPUは別の動物に着替える
+    private func avoidTwins() {
+        let human = Set(players.filter { !$0.isCPU }.map(\.animal))
+        for i in players.indices where players[i].isCPU && human.contains(players[i].animal) {
+            let used = Set(players.map(\.animal))
+            if let a = Animal.allCases.first(where: { !used.contains($0) }) {
+                players[i].animal = a
+                players[i].name = a.nickname
+            }
+        }
+    }
+
+    private func broadcastLobby() {
+        guard role == .host, screen == .lobby else { return }
+        for (id, l) in links { l.send(DownMessage.lobby(players: players, rules: rules, you: id)) }
+    }
+
+    func leave() {
+        gameTask?.cancel(); gameTask = nil
+        retryTask?.cancel(); retryTask = nil
+        for l in links.values { l.sendAndClose(DownMessage.closed) }
+        links = [:]; tokens = [:]; lobbyLinks = [:]
+        listener?.cancel(); listener = nil
+        if let u = uplink { u.onClose = nil; u.sendAndClose(UpMessage.bye) }
+        uplink = nil
+        hostAddress = nil
+        snapshot = nil; deadline = nil; roomCode = nil
+        reconnecting = false; connecting = false
+        engine = nil
+        players = []
+        role = .solo
+        myID = UUID().uuidString
+        screen = .title
+    }
+
+    // MARK: ホスト: 待ち受け
+
+    private func startListening() {
+        listener?.cancel()
+        roomCode = nil
+        guard let ip = RoomCode.localIP() else {
+            notice = "Wi-Fi につながっていないため、部屋コードを作れません。Wi-Fi かインターネット共有をオンにしてから、部屋を作り直してください。"
+            return
+        }
+        listen(ip: ip, index: portIndex, tries: 0)
+    }
+
+    private func listen(ip: String, index: Int, tries: Int) {
+        guard tries < 8, let port = NWEndpoint.Port(rawValue: RoomCode.port(index)) else {
+            notice = "部屋を開けませんでした。アプリを再起動してもう一度お試しください。"
+            return
+        }
+        let p = Link.parameters()
+        p.allowLocalEndpointReuse = true
+        guard let l = try? NWListener(using: p, on: port) else {
+            listen(ip: ip, index: (index + 1) % 8, tries: tries + 1)
+            return
+        }
+        listener = l
+        l.stateUpdateHandler = { [weak self] st in
+            MainActor.assumeIsolated {
+                guard let self, self.listener === l else { return }
+                switch st {
+                case .ready:
+                    self.portIndex = index
+                    self.roomCode = RoomCode.encode(ip: ip, portIndex: index)
+                case .failed:
+                    l.cancel()
+                    self.listen(ip: ip, index: (index + 1) % 8, tries: tries + 1)
+                default: break
+                }
+            }
+        }
+        l.newConnectionHandler = { [weak self] c in
+            MainActor.assumeIsolated { self?.accept(c) }
+        }
+        l.start(queue: .main)
+    }
+
+    private func accept(_ c: NWConnection) {
+        guard lobbyLinks.count < 12 else { c.cancel(); return }
+        let link = Link(c)
+        let key = ObjectIdentifier(link)
+        lobbyLinks[key] = link
+        link.onData = { [weak self, weak link] d in
+            guard let self, let link, let m = try? JSONDecoder().decode(UpMessage.self, from: d) else { return }
+            self.handle(m, from: link)
+        }
+        link.onClose = { [weak self, weak link] in
+            guard let self, let link else { return }
+            self.lobbyLinks[key] = nil
+            if let id = self.links.first(where: { $0.value === link })?.key { self.dropped(id) }
+        }
+        link.start()
+    }
+
+    private func handle(_ m: UpMessage, from link: Link) {
+        let id = links.first { $0.value === link }?.key
+        switch m {
+        case .hello(let v, let tok, let name, let animal):
+            guard id == nil else { return }
+            guard v == RoomCode.version else { link.sendAndClose(DownMessage.refused("アプリのバージョンが違います。全員同じ版にそろえてください。")); return }
+            if let old = tokens[tok], players.contains(where: { $0.id == old }) {
+                // 復帰
+                if let prev = links[old] { links[old] = nil; prev.onClose = nil; prev.finish() }
+                links[old] = link
+                setConnected(old, true)
+                if screen == .table { sendTable(to: old, event: .sync) } else { broadcastLobby() }
+                return
+            }
+            guard screen == .lobby else { link.sendAndClose(DownMessage.refused("ゲームはもう始まっています。")); return }
+            if players.count >= GameHub.maxPlayers {
+                link.sendAndClose(DownMessage.refused("満席です(最大6人)。"))
+                return
+            }
+            let new = UUID().uuidString
+            tokens[tok] = new
+            links[new] = link
+            players.append(PlayerInfo(id: new, name: GameHub.clean(name), animal: animal))
+            avoidTwins()
+            broadcastLobby()
+            Sound.shared.play(.join)
+        case .profile(let name, let animal):
+            guard let id, screen == .lobby, let i = players.firstIndex(where: { $0.id == id }) else { return }
+            players[i].name = GameHub.clean(name)
+            players[i].animal = animal
+            avoidTwins()
+            broadcastLobby()
+        case .act(let turn, let action):
+            guard let id, let e = engine, let t = e.toAct, gamePlayers.indices.contains(t), gamePlayers[t].id == id, turn == turnID else { return }
+            pending = (turn, action)
+        case .ping: break
+        case .bye:
+            if let id { links[id] = nil; dropped(id) }
+            link.finish()
+        }
+    }
+
+    private func dropped(_ id: String) {
+        links[id] = nil
+        if screen == .table { setConnected(id, false) } else {
+            players.removeAll { $0.id == id }
+            tokens = tokens.filter { $0.value != id }
+            broadcastLobby()
+        }
+    }
+
+    private func setConnected(_ id: String, _ on: Bool) {
+        if let i = players.firstIndex(where: { $0.id == id }) { players[i].connected = on }
+        if let i = gamePlayers.firstIndex(where: { $0.id == id }) { gamePlayers[i].connected = on }
+        if let i = players.firstIndex(where: { $0.id == id }), screen == .table {
+            notice = on ? "\(players[i].name) が復帰しました" : "\(players[i].name) の接続が切れました。戻るまでCPUが代わりに打ちます"
+        }
+    }
+
+    /// 生存確認
+    private func startPulse() {
+        pulse = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard let self else { return }
+                if self.role == .guest { self.uplink?.send(UpMessage.ping) }
+                if self.role == .host {
+                    for l in Array(self.links.values) where Date().timeIntervalSince(l.lastHeard) > 16 { l.finish() }
+                }
+            }
+        }
+    }
+
+    /// アプリが前面に戻ったとき
+    func resumed() {
+        if role == .host, let l = listener {
+            switch l.state {
+            case .failed, .cancelled: startListening()
+            default: break
+            }
+        }
+        if role == .guest, screen == .table || screen == .lobby, uplink == nil { lost() }
+    }
+
+    // MARK: 参加者
+
+    func join(code: String) {
+        guard let a = RoomCode.decode(code) else { notice = "コードは7文字です。もう一度確認してください。"; return }
+        role = .guest
+        hostAddress = a
+        connecting = true
+        connect()
+        retryTask?.cancel()
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled, let self, self.connecting else { return }
+            self.cancelJoin()
+            self.notice = "部屋が見つかりません。\n・全員が同じ Wi-Fi(またはテザリング)につながっているか\n・設定アプリ →「プライバシーとセキュリティ」→「ローカルネットワーク」でこのアプリがオンか\nを確認してください。"
+        }
+    }
+
+    func cancelJoin() {
+        connecting = false
+        retryTask?.cancel()
+        uplink?.onClose = nil
+        uplink?.finish()
+        uplink = nil
+        if screen != .table { role = .solo }
+    }
+
+    private func connect() {
+        guard let a = hostAddress, let port = NWEndpoint.Port(rawValue: a.port) else { return }
+        let l = Link(NWConnection(host: NWEndpoint.Host(a.ip), port: port, using: Link.parameters()))
+        uplink = l
+        l.onReady = { [weak self, weak l] in
+            guard let self else { return }
+            l?.send(UpMessage.hello(version: RoomCode.version, token: self.token, name: GameHub.clean(self.myName), animal: self.myAnimal))
+        }
+        l.onWaiting = { [weak l] in
+            // 許可ダイアログの直後などは少し待って再試行
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                l?.connection.restart()
+            }
+        }
+        l.onData = { [weak self] d in
+            guard let self, let m = try? JSONDecoder().decode(DownMessage.self, from: d) else { return }
+            self.received(m)
+        }
+        l.onClose = { [weak self, weak l] in
+            guard let self, self.uplink === l else { return }
+            self.uplink = nil
+            self.lost()
+        }
+        l.start()
+    }
+
+    private func received(_ m: DownMessage) {
+        switch m {
+        case .lobby(let p, let r, let you):
+            connecting = false; reconnecting = false
+            retryTask?.cancel()
+            myID = you
+            players = p
+            rules = r
+            snapshot = nil
+            screen = .lobby
+        case .table(let s):
+            connecting = false; reconnecting = false
+            retryTask?.cancel()
+            rules = s.rules
+            show(s)
+        case .refused(let why):
+            let u = uplink
+            uplink = nil
+            u?.onClose = nil
+            u?.finish()
+            leave()
+            screen = .title
+            notice = why
+        case .closed:
+            let u = uplink
+            uplink = nil
+            u?.onClose = nil
+            u?.finish()
+            leave()
+            notice = "ホストが部屋を閉じました。"
+        }
+    }
+
+    private func lost() {
+        guard role == .guest, hostAddress != nil else { return }
+        if connecting { // 参加操作中: 少し待って再挑戦
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard let self, self.connecting, self.uplink == nil else { return }
+                self.connect()
+            }
+            return
+        }
+        guard !reconnecting else { return }
+        reconnecting = true
+        retryTask?.cancel()
+        retryTask = Task { [weak self] in
+            for _ in 0..<20 {
+                guard let self, !Task.isCancelled, self.reconnecting else { return }
+                if self.uplink == nil { self.connect() }
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+            guard let self, !Task.isCancelled, self.reconnecting else { return }
+            self.leave()
+            self.notice = "ホストとの接続が切れました。"
+        }
+    }
+
+    // MARK: 自分の操作
+
+    func act(_ a: PlayerAction) {
+        guard let s = snapshot, s.legal != nil else { return }
+        if role == .guest { uplink?.send(UpMessage.act(turn: s.seq, action: a)) } else { pending = (turnID, a) }
+        snapshot?.legal = nil       // 二重押し防止
+        deadline = nil
+    }
+
+    private func show(_ s: Snapshot) {
+        snapshot = s
+        deadline = s.secondsLeft.map { Date().addingTimeInterval($0) }
+        if screen != .table { screen = .table }
+        onSnapshot?(s)
+    }
+
+    // MARK: ホスト: ゲーム進行
+
+    func startGame() {
+        guard role != .guest, players.count >= 2 else { return }
+        gamePlayers = players
+        engine = nil
+        ranking = []
+        handNo = 0
+        gameTask?.cancel()
+        gameTask = Task { [weak self] in await self?.runGame() }
+    }
+
+    func backToLobby() {
+        guard role != .guest else { return }
+        gameTask?.cancel(); gameTask = nil
+        let gone = players.filter { !$0.connected }.map(\.id)
+        players.removeAll { gone.contains($0.id) }
+        tokens = tokens.filter { !gone.contains($0.value) }
+        snapshot = nil
+        screen = .lobby
+        broadcastLobby()
+    }
+
+    private func pause(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1_000_000_000)) }
+
+    private func runGame() async {
+        var e = HoldemEngine(chips: Array(repeating: rules.startChips, count: gamePlayers.count),
+                             firstDealer: Int.random(in: 0..<gamePlayers.count))
+        engine = e
+        screen = .table
+        publish(.sync)
+        await pause(2.2)
+
+        while !Task.isCancelled && e.aliveSeats.count > 1 {
+            handNo += 1
+            let b = rules.blinds(hand: handNo)
+            var rng = SystemRandomNumberGenerator()
+            e.startHand(small: b.small, big: b.big, deck: Card.fullDeck.shuffled(using: &rng), moveButton: handNo > 1)
+            last = [:]; collected = false; revealed = false
+            engine = e
+            publish(.deal)
+            await pause(1.0 + 0.13 * Double(e.aliveSeats.count * 2))
+
+            while !Task.isCancelled {
+                while let t = e.toAct {
+                    turnID = seq + 1
+                    let human = !gamePlayers[t].isCPU && gamePlayers[t].connected
+                    currentDeadline = human && rules.turnSeconds > 0 ? Date().addingTimeInterval(Double(rules.turnSeconds)) : nil
+                    publish(.turn)
+                    let choice = await decide(e, t)
+                    if Task.isCancelled { return }
+                    let before = e.currentBet
+                    let done = e.apply(choice)
+                    currentDeadline = nil
+                    var kind: ActKind
+                    switch done {
+                    case .fold: kind = .fold
+                    case .check: kind = .check
+                    case .call: kind = .call
+                    case .raise: kind = before == 0 ? .bet : .raise
+                    }
+                    if e.seats[t].allIn { kind = .allIn }
+                    last[t] = kind
+                    engine = e
+                    publish(.action(seat: t, kind: kind, amount: e.seats[t].bet))
+                    await pause(kind == .allIn ? 1.9 : 0.8)
+                }
+                if Task.isCancelled { return }
+                if e.seats.contains(where: { $0.bet > 0 }) {
+                    collected = true
+                    publish(.collect)
+                    await pause(0.75)
+                }
+                if e.isHandDecided || e.street == .river { break }
+                let runout = e.seats.filter(\.canAct).count <= 1
+                if runout && !revealed {
+                    revealed = true
+                    publish(.reveal)
+                    await pause(2.2)
+                }
+                _ = e.advanceStreet()
+                collected = false
+                last = last.filter { $0.value == .fold || $0.value == .allIn }
+                engine = e
+                publish(.street)
+                await pause(runout ? 2.4 : (e.street == .flop ? 1.5 : 1.1))
+            }
+            if Task.isCancelled { return }
+            if !e.isHandDecided && !revealed {
+                revealed = true
+                publish(.reveal)
+                await pause(2.4)
+            }
+            let shares = e.settle()
+            engine = e
+            publish(.award(shares))
+            await pause(revealed ? 4.2 : 2.4)
+            for i in e.markBusted() { ranking.insert(gamePlayers[i].name, at: 0) }
+            engine = e
+            publish(.handEnd)
+            await pause(0.9)
+        }
+        if Task.isCancelled { return }
+        if let w = e.aliveSeats.first { ranking.insert(gamePlayers[w].name, at: 0) }
+        publish(.gameOver)
+    }
+
+    private func decide(_ e: HoldemEngine, _ t: Int) async -> PlayerAction {
+        pending = nil
+        let started = Date()
+        let limit = rules.turnSeconds > 0 ? Double(rules.turnSeconds) + 1.5 : .infinity
+        while !gamePlayers[t].isCPU && gamePlayers[t].connected && !Task.isCancelled {
+            if let p = pending, p.turn == turnID { pending = nil; return p.action }
+            #if DEBUG
+            if Demo.autoPlay && t == 0 { await pause(1.2); break }
+            #endif
+            if Date().timeIntervalSince(started) > limit { return e.legal(for: t).canCheck ? .check : .fold }
+            await pause(0.05)
+        }
+        if Task.isCancelled { return .fold }
+        let s = e.seats[t]
+        let l = e.legal(for: t)
+        let action = await CPUBrain.decide(BrainInput(
+            hole: s.hole, board: e.board, pot: e.potTotal, legal: l, myBet: s.bet, myChips: s.chips, bigBlind: e.bigBlind,
+            opponents: max(1, e.contenders.count - 1), street: e.street, level: rules.level, person: gamePlayers[t].animal.person))
+        // 迷う局面ほど長く考える
+        let heavy = Double(l.toCall) / Double(max(1, s.chips + l.toCall))
+        await pause(Double.random(in: 0.6...1.3) + min(1.4, heavy * 2.4))
+        return action
+    }
+
+    private func publish(_ ev: TableEvent) {
+        seq += 1
+        guard engine != nil else { return }
+        for (id, _) in links { sendTable(to: id, event: ev) }
+        if let i = gamePlayers.firstIndex(where: { $0.id == myID }), let s = view(for: i, ev) { show(s) }
+    }
+
+    private func sendTable(to id: String, event: TableEvent) {
+        guard let i = gamePlayers.firstIndex(where: { $0.id == id }), let s = view(for: i, event) else { return }
+        links[id]?.send(DownMessage.table(s))
+    }
+
+    private func view(for me: Int, _ ev: TableEvent) -> Snapshot? {
+        guard let e = engine else { return nil }
+        var s = Snapshot()
+        s.seq = seq
+        s.event = ev
+        s.hand = handNo
+        s.small = e.smallBlind; s.big = e.bigBlind
+        s.street = e.street
+        s.dealer = e.dealer
+        s.toAct = e.toAct
+        if e.toAct != nil, let d = currentDeadline { s.secondsLeft = max(0, d.timeIntervalSinceNow) }
+        s.board = e.board
+        let onTable = collected ? 0 : e.seats.reduce(0) { $0 + $1.bet }
+        s.pot = e.potTotal - onTable
+        s.mySeat = me
+        s.rules = rules
+        s.ranking = ranking
+        s.seats = e.seats.indices.map { i in
+            let q = e.seats[i]
+            var v = SeatView(id: i, player: gamePlayers[i], chips: q.chips, bet: collected ? 0 : q.bet,
+                             hasCards: q.inHand, folded: q.folded, allIn: q.allIn, out: q.out, last: last[i])
+            if revealed && q.inHand {
+                v.revealed = q.hole
+                v.handName = HandRank.name(HandRank.score(q.hole + e.board))
+            }
+            return v
+        }
+        s.myHole = e.seats[me].hole
+        if ev == .turn || ev == .sync, e.toAct == me { s.legal = e.legal(for: me) }
+        return s
+    }
+}
+
+#if DEBUG
+/// 開発時の自動デモ(起動引数 -demo bar|casino|beach)
+nonisolated enum Demo {
+    static let args = ProcessInfo.processInfo.arguments
+    static var venue: Venue? {
+        guard let i = args.firstIndex(of: "-demo"), i + 1 < args.count else { return nil }
+        return ["bar": .bar, "casino": .casino, "beach": .beach][args[i + 1]]
+    }
+    static var autoPlay: Bool { args.contains("-auto") }
+    static var peek: Bool { args.contains("-peek") }
+    static var screen: String? {
+        guard let i = args.firstIndex(of: "-screen"), i + 1 < args.count else { return nil }
+        return args[i + 1]
+    }
+}
+#endif
+
+// MARK: - 12. 音(すべて波形合成)
+
+nonisolated enum Synth {
+    static let rate: Float = 22050
+
+    static func tone(_ dur: Float, _ f: (Float, inout Dice) -> Float) -> [Float] {
+        var d = Dice(3)
+        return (0..<Int(dur * rate)).map { f(Float($0) / rate, &d) }
+    }
+
+    static func chip(_ count: Int) -> [Float] {
+        let n = Int((0.22 + Float(count) * 0.055) * rate)
+        var out = [Float](repeating: 0, count: n)
+        var d = Dice(count * 31)
+        for c in 0..<count {
+            let start = Int((Float(c) * 0.05 + d.range(0, 0.018)) * rate)
+            let base = d.range(2600, 3900), amp = d.range(0.16, 0.30)
+            for i in 0..<Int(0.16 * rate) where start + i < n {
+                let t = Float(i) / rate
+                let e = exp(-t * 42)
+                let s = sin(2 * .pi * base * t) + 0.6 * sin(2 * .pi * base * 1.52 * t) + 0.35 * sin(2 * .pi * base * 2.31 * t)
+                out[start + i] += s * e * amp * 0.6
+            }
+        }
+        return out
+    }
+
+    static func card() -> [Float] {
+        var lp: Float = 0, lp2: Float = 0
+        return tone(0.17) { t, d in
+            let n = d.range(-1, 1)
+            lp += (n - lp) * 0.55
+            lp2 += (lp - lp2) * 0.12
+            let e = min(1, t * 60) * exp(-t * 24)
+            return (lp - lp2) * e * 0.55
+        }
+    }
+
+    static func knock() -> [Float] {
+        tone(0.42) { t, d in
+            func hit(_ s: Float) -> Float {
+                let u = t - s
+                if u < 0 { return 0 }
+                return (sin(2 * .pi * 170 * u) * exp(-u * 40) + d.range(-1, 1) * 0.25 * exp(-u * 160)) * 0.6
+            }
+            return hit(0) + hit(0.15)
+        }
+    }
+
+    static func bell(_ notes: [Float], gap: Float, decay: Float, amp: Float) -> [Float] {
+        let dur = Float(notes.count) * gap + 1.4
+        return tone(dur) { t, _ in
+            var s: Float = 0
+            for (i, f) in notes.enumerated() {
+                let u = t - Float(i) * gap
+                if u > 0 { s += (sin(2 * .pi * f * u) + 0.35 * sin(2 * .pi * f * 2 * u) + 0.12 * sin(2 * .pi * f * 3.01 * u)) * exp(-u * decay) * min(1, u * 200) }
+            }
+            return s * amp
+        }
+    }
+
+    static func thump() -> [Float] {
+        tone(0.9) { t, _ in sin(2 * .pi * (48 + 60 * exp(-t * 18)) * t) * exp(-t * 5) * 0.8 }
+    }
+
+    /// 会場の環境音+生演奏風のBGM(ループ)
+    static func ambience(_ v: Venue) -> [Float] {
+        let beat: Float = v == .casino ? 0.54 : (v == .bar ? 0.72 : 0.62)
+        let bars = 8
+        let n = Int(beat * 4 * Float(bars) * rate)
+        var out = [Float](repeating: 0, count: n)
+        func midi(_ m: Int) -> Float { 440 * pow(2, Float(m - 69) / 12) }
+        func note(_ start: Float, _ m: Int, _ len: Float, _ amp: Float, _ kind: Int) {
+            let f = midi(m), s0 = Int(start * rate), c = Int((len + 0.5) * rate)
+            for i in 0..<c {
+                let t = Float(i) / rate
+                var e = min(1, t * 90)
+                if t > len { e *= max(0, 1 - (t - len) / 0.5) }
+                var s: Float
+                switch kind {
+                case 0: // エレピ
+                    s = sin(2 * .pi * f * t + 0.9 * sin(2 * .pi * f * 2 * t) * exp(-t * 5)) * exp(-t * 1.5)
+                case 1: // ウッドベース
+                    s = (sin(2 * .pi * f * t) + 0.35 * sin(2 * .pi * f * 2 * t) * exp(-t * 6)) * exp(-t * 2.6)
+                default: // ナイロンギター
+                    s = (sin(2 * .pi * f * t) + 0.45 * sin(4 * .pi * f * t) * exp(-t * 5) + 0.2 * sin(6 * .pi * f * t) * exp(-t * 9)) * exp(-t * 3.2)
+                }
+                s *= e * amp
+                out[(s0 + i) % n] += s
+            }
+        }
+        var d = Dice(v.rawValue * 13 + 5)
+        // コード進行(ルート, 構成音)
+        let prog: [(Int, [Int])]
+        switch v {
+        case .bar: prog = [(38, [60, 64, 65, 69]), (43, [59, 64, 65, 69]), (36, [59, 62, 64, 67]), (45, [61, 64, 67, 70])]
+        case .casino: prog = [(41, [63, 67, 68, 72]), (46, [62, 67, 68, 72]), (39, [62, 65, 67, 70]), (36, [58, 64, 67, 73])]
+        case .beach: prog = [(36, [60, 64, 67, 71]), (45, [60, 64, 67, 69]), (38, [60, 62, 65, 69]), (43, [59, 62, 65, 69])]
+        }
+        for b in 0..<bars {
+            let (root, ch) = prog[b % 4]
+            let t0 = Float(b) * beat * 4
+            switch v {
+            case .bar, .casino:
+                for (k, st) in [(0, 0), (1, 7), (2, 12), (3, 10)] { note(t0 + Float(k) * beat, root + st - (st > 9 ? 0 : 0), beat * 0.9, 0.17, 1) }
+                for m in ch { note(t0 + beat * 0.0, m, beat * 1.4, 0.045, 0); note(t0 + beat * 2.5, m, beat * 0.9, 0.036, 0) }
+                for q in 0..<4 where d.next() > 0.45 { note(t0 + (Float(q) + (d.next() > 0.5 ? 0.66 : 0)) * beat, ch[Int(d.next() * 4)] + 12, beat * 0.7, 0.05, 0) }
+            case .beach:
+                note(t0, root, beat * 1.6, 0.13, 1); note(t0 + beat * 2.5, root + 7, beat, 0.11, 1)
+                for (k, i) in [0, 2, 1, 3, 2, 1, 3, 2].enumerated() { note(t0 + Float(k) * beat * 0.5, ch[i] + (k % 3 == 0 ? 12 : 0), beat * 0.8, 0.055, 2) }
+            }
+        }
+        // 環境ノイズ
+        var a: Float = 0, b: Float = 0, c: Float = 0
+        for i in 0..<n {
+            let t = Float(i) / Float(n)
+            let w = d.range(-1, 1)
+            a += (w - a) * 0.03
+            b += (w - b) * 0.25
+            c += (a - c) * 0.04
+            switch v {
+            case .bar: // 雨とざわめき
+                out[i] += (b - a) * 0.030 + c * 0.35
+            case .casino:
+                out[i] += (a - c) * 0.06 + (d.next() > 0.99985 ? 0.05 : 0)
+            case .beach: // 寄せては返す波
+                let s = 0.5 - 0.5 * cos(t * 2 * .pi * 3)
+                out[i] += (b * 0.10 + a * 0.5) * (0.12 + 0.88 * s * s) * 0.55
+            }
+            // ブラシのハイハット
+            if v != .beach {
+                let q = (Float(i) / rate / beat).truncatingRemainder(dividingBy: 2)
+                let u = min(abs(q - 1), q >= 1.66 ? q - 1.66 : 9) * beat
+                if q >= 1 { out[i] += (w - b) * exp(-u * 26) * 0.028 }
+            }
+        }
+        return out.map { max(-1, min(1, $0)) }
+    }
+}
+
+@MainActor
+final class Sound {
+    enum Effect: CaseIterable { case chips, manyChips, card, knock, turn, win, lose, allIn, join, tick }
+
+    static let shared = Sound()
+    private let engine = AVAudioEngine()
+    private let music = AVAudioPlayerNode()
+    private var pool: [AVAudioPlayerNode] = []
+    private var nextNode = 0
+    private var buffers: [Effect: AVAudioPCMBuffer] = [:]
+    private var loops: [Venue: AVAudioPCMBuffer] = [:]
+    private var current: Venue?
+    private var ready = false
+    private let format = AVAudioFormat(standardFormatWithSampleRate: Double(Synth.rate), channels: 1)
+
+    var effectsOn = true
+    var musicOn = true { didSet { music.volume = musicOn ? 0.55 : 0 } }
+
+    func prepare() async {
+        guard !ready, let format else { return }
+        ready = true
+        try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        let raw = await Task.detached(priority: .userInitiated) { () -> [[Float]] in
+            [Synth.chip(3), Synth.chip(9), Synth.card(), Synth.knock(), Synth.bell([880, 1318], gap: 0.11, decay: 6, amp: 0.16),
+             Synth.bell([523, 659, 784, 1046, 1318], gap: 0.10, decay: 3.2, amp: 0.15), Synth.bell([392, 311], gap: 0.22, decay: 3.5, amp: 0.13),
+             Synth.thump(), Synth.bell([659, 880], gap: 0.09, decay: 6, amp: 0.13), Synth.bell([1500], gap: 0.1, decay: 40, amp: 0.10)]
+        }.value
+        for (k, r) in zip(Effect.allCases, raw) { buffers[k] = buffer(r, format) }
+        engine.attach(music)
+        engine.connect(music, to: engine.mainMixerNode, format: format)
+        for _ in 0..<8 {
+            let n = AVAudioPlayerNode()
+            engine.attach(n)
+            engine.connect(n, to: engine.mainMixerNode, format: format)
+            pool.append(n)
+        }
+        try? engine.start()
+        if let v = current { current = nil; ambience(v) }
+    }
+
+    private func buffer(_ s: [Float], _ f: AVAudioFormat) -> AVAudioPCMBuffer? {
+        guard let b = AVAudioPCMBuffer(pcmFormat: f, frameCapacity: AVAudioFrameCount(s.count)), let ch = b.floatChannelData else { return nil }
+        b.frameLength = AVAudioFrameCount(s.count)
+        for (i, v) in s.enumerated() { ch[0][i] = v }
+        return b
+    }
+
+    private func alive() -> Bool {
+        if !engine.isRunning { try? engine.start() }
+        return engine.isRunning
+    }
+
+    func play(_ e: Effect, volume: Float = 1) {
+        guard effectsOn, !pool.isEmpty, let b = buffers[e], alive() else { return }
+        let n = pool[nextNode]
+        nextNode = (nextNode + 1) % pool.count
+        n.stop()
+        n.volume = volume
+        n.scheduleBuffer(b, at: nil, options: [], completionHandler: nil)
+        n.play()
+    }
+
+    func play(_ e: Effect, after s: Double, volume: Float = 1) {
+        Task { try? await Task.sleep(nanoseconds: UInt64(s * 1_000_000_000)); play(e, volume: volume) }
+    }
+
+    func ambience(_ v: Venue) {
+        guard current != v else { return }
+        current = v
+        guard let format, !pool.isEmpty else { return }
+        Task {
+            if loops[v] == nil {
+                let raw = await Task.detached(priority: .utility) { Synth.ambience(v) }.value
+                loops[v] = buffer(raw, format)
+            }
+            guard current == v, let b = loops[v], alive() else { return }
+            music.stop()
+            music.volume = musicOn ? 0.55 : 0
+            music.scheduleBuffer(b, at: nil, options: [.loops], completionHandler: nil)
+            music.play()
+        }
+    }
+
+    func resume() { if ready, alive(), let v = current { if !music.isPlaying { current = nil; ambience(v) } } }
+}
+
+@MainActor
+enum Haptic {
+    static func tap(_ s: UIImpactFeedbackGenerator.FeedbackStyle = .light) { UIImpactFeedbackGenerator(style: s).impactOccurred() }
+    static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+}
+
+// MARK: - 13. 卓の舞台(3D演出)
+
+nonisolated enum Quality: Int, CaseIterable, Sendable {
+    case light = 0, high
+    var title: String { ["軽め", "高画質"][rawValue] }
+}
+
+@MainActor
+final class CardNode {
+    let root = SCNNode()        // 位置と向き
+    let flip = SCNNode()        // 裏返し
+    private let front = SCNPlane(width: CardNode.w, height: CardNode.h)
+    static let w: CGFloat = 0.094, h: CGFloat = 0.132
+    static let down: Float = .pi / 2, up: Float = -.pi / 2
+    private static let backMaterial = Look.pbr(Look.back(), 0.42)
+    private static let blank = Look.pbr(UIColor(hex: 0xF3EDDF), 0.5)
+
+    init(face: Card? = nil) {
+        front.cornerRadius = 0.007
+        front.cornerSegmentCount = 5
+        front.materials = [CardNode.blank]
+        let f = SCNNode(geometry: front)
+        f.position = SCNVector3(0, 0, 0.0008)
+        let bp = SCNPlane(width: CardNode.w, height: CardNode.h)
+        bp.cornerRadius = 0.007
+        bp.cornerSegmentCount = 5
+        bp.materials = [CardNode.backMaterial]
+        let b = SCNNode(geometry: bp)
+        b.position = SCNVector3(0, 0, -0.0008)
+        b.eulerAngles = SCNVector3(0, Float.pi, 0)
+        flip.addChildNode(f)
+        flip.addChildNode(b)
+        flip.eulerAngles = SCNVector3(CardNode.down, 0, 0)
+        root.addChildNode(flip)
+        if let c = face { set(c) }
+    }
+
+    func set(_ c: Card) {
+        let m = Look.pbr(Look.face(c), 0.42)
+        m.diffuse.mipFilter = .linear
+        front.materials = [m]
+    }
+
+    func highlight(_ on: Bool) {
+        guard let m = front.materials.first else { return }
+        m.emission.contents = on ? UIColor(hex: 0x6A5522) : UIColor.black
+        m.multiply.contents = on ? UIColor.white : UIColor(white: 0.45, alpha: 1)
+    }
+}
+
+@MainActor
+final class Stage: ObservableObject {
+    let scene = SCNScene()
+    let view = SCNView(frame: .zero)
+
+    @Published var tags: [Int: CGPoint] = [:]
+    @Published var loading = true
+    @Published var peeking = false
+
+    private let camBase = SCNNode(), camSway = SCNNode(), camNode = SCNNode()
+    private let camera = SCNCamera()
+    private let peekRig = SCNNode()
+    private var peekCards: [CardNode] = []
+    private var peekHands: [SCNNode] = []
+    private let table = SCNNode()
+    private let props = SCNNode()       // カードとチップ
+    private var venueSet: VenueSet?
+    private var wantedVenue: Venue?
+    private var chairs = SCNNode()
+
+    private struct Slot {
+        var node: SCNNode
+        var angle: Float
+        var rig: CharacterRig?
+        var animal: Animal
+        var head: V3
+    }
+    private var slots: [Slot] = []
+    private var mySeat = 0
+    private var layoutKey = ""
+
+    private var hole: [Int: [CardNode]] = [:]
+    private var board: [CardNode] = []
+    private var bets: [Int: SCNNode] = [:]
+    private var stacks: [Int: SCNNode] = [:]
+    private var stackAmount: [Int: Int] = [:]
+    private var potNode: SCNNode?
+    private let dealerButton = SCNNode()
+    private var last: Snapshot?
+    private var lookYaw: Float = 0, lookPitch: Float = 0
+    private var aimYaw: Float = 0, aimPitch: Float = 0
+    private var portraitMode = false
+    private var generation = 0
+
+    static let feltR: Float = 0.74, seatR: Float = 0.98
+    static let eye = V3(0, 0.70, 1.34)
+    static let basePitch: Float = -0.335
+    static let baseFov: CGFloat = 47
+
+    var quality: Quality = .high { didSet { applyQuality() } }
+    var brightness: Float = 0 { didSet { camera.exposureOffset = CGFloat(brightness) } }
+
+    init() {
+        view.scene = scene
+        view.backgroundColor = .black
+        view.isPlaying = true
+        view.rendersContinuously = true
+        view.isUserInteractionEnabled = false
+        view.preferredFramesPerSecond = 60
+        scene.background.contents = UIColor.black
+
+        camera.fieldOfView = Stage.baseFov
+        camera.projectionDirection = .vertical
+        camera.zNear = 0.04
+        camera.zFar = 140
+        camera.wantsHDR = true
+        camera.wantsExposureAdaptation = false
+        camera.bloomIntensity = 0.75
+        camera.bloomThreshold = 0.82
+        camera.bloomBlurRadius = 12
+        camera.vignettingIntensity = 0.75
+        camera.vignettingPower = 0.8
+        camera.contrast = 0.12
+        camera.saturation = 1.06
+        camera.grainIntensity = 0.06
+        camera.grainScale = 1.0
+        camera.grainIsColored = false
+        camera.colorFringeStrength = 0.35
+        camNode.camera = camera
+        camSway.addChildNode(camNode)
+        camBase.addChildNode(camSway)
+        camBase.position = SCNVector3(Stage.eye.x, Stage.eye.y, Stage.eye.z)
+        camBase.eulerAngles = SCNVector3(Stage.basePitch, 0, 0)
+        scene.rootNode.addChildNode(camBase)
+        view.pointOfView = camNode
+        camNode.addChildNode(peekRig)
+        // 手持ちカメラのような、ごくわずかな揺れ
+        let a = SCNAction.group([.rotateTo(x: 0.0035, y: 0.005, z: 0.0015, duration: 3.1), .move(to: SCNVector3(0.004, 0.003, 0), duration: 3.1)])
+        let b = SCNAction.group([.rotateTo(x: -0.003, y: -0.0045, z: -0.0015, duration: 3.7), .move(to: SCNVector3(-0.004, -0.002, 0), duration: 3.7)])
+        a.timingMode = .easeInEaseOut
+        b.timingMode = .easeInEaseOut
+        camSway.runAction(.repeatForever(.sequence([a, b])))
+
+        scene.rootNode.addChildNode(table)
+        scene.rootNode.addChildNode(chairs)
+        scene.rootNode.addChildNode(props)
+        applyQuality()
+        trackTags()
+    }
+
+    private func applyQuality() {
+        let hi = quality == .high
+        view.antialiasingMode = hi ? .multisampling4X : .multisampling2X
+        view.contentScaleFactor = hi ? min(UIScreen.main.scale, 2.5) : 1.5
+        camera.wantsDepthOfField = hi
+        camera.fStop = 1.1
+        camera.apertureBladeCount = 7
+        camera.focalBlurSampleCount = 22
+        camera.focusDistance = 1.7
+        camera.screenSpaceAmbientOcclusionIntensity = hi ? 1.1 : 0
+        camera.screenSpaceAmbientOcclusionRadius = 0.06
+        camera.screenSpaceAmbientOcclusionBias = 0.01
+        camera.motionBlurIntensity = 0
+    }
+
+    // MARK: 読み込み
+
+    func prepare(animals: [Animal], venue: Venue) async {
+        if Look.kit == nil || venueSet == nil { loading = true }
+        await Vault.shared.prepare(animals)
+        if table.childNodes.isEmpty { buildTable() }
+        await setVenue(venue)
+        loading = false
+    }
+
+    func setVenue(_ v: Venue) async {
+        wantedVenue = v
+        guard venueSet?.venue != v else { return }
+        let set = await VenueSet.load(v)
+        guard wantedVenue == v, venueSet?.venue != v else { return }
+        venueSet?.root.removeFromParentNode()
+        venueSet = set
+        scene.rootNode.addChildNode(set.root)
+        scene.lightingEnvironment.contents = set.tex("env")
+        scene.lightingEnvironment.intensity = [0.75, 0.85, 0.95][v.rawValue]
+        layoutKey = ""      // 椅子と小物を会場に合わせて作り直す
+        Sound.shared.ambience(v)
+    }
+
+    // MARK: 卓
+
+    private func buildTable() {
+        guard let kit = Look.kit else { return }
+        let felt = Look.image("felt") {
+            Canvas.image(1024, 1024) { g in
+                g.fill(UIColor(hex: 0x0E4630))
+                g.glow(512, 512, 512, [(0, UIColor(hex: 0x1B6B49)), (0.65, UIColor(hex: 0x115239)), (1, UIColor(hex: 0x0A3423))])
+                let gold = UIColor(hex: 0xD6B25E, alpha: 0.75)
+                g.ring(512, 512, 372, 4, gold)
+                g.ring(512, 512, 362, 1.5, gold)
+                g.line(UIBezierPath(roundedRect: CGRect(x: 322, y: 512, width: 380, height: 128), cornerRadius: 18), 2.5, UIColor(hex: 0xD6B25E, alpha: 0.35))
+                g.text("ANIMAL HOLD'EM", 512, 690, Look.serif(38, .semibold), UIColor(hex: 0xD6B25E, alpha: 0.55))
+                g.shape(UIBezierPath(ovalIn: CGRect(x: 484, y: 316, width: 56, height: 44)), UIColor(hex: 0xD6B25E, alpha: 0.35))
+                for (x, y) in [(476, 304), (500, 286), (524, 286), (548, 304)] as [(CGFloat, CGFloat)] {
+                    g.shape(UIBezierPath(ovalIn: CGRect(x: x - 10, y: y - 13, width: 20, height: 26)), UIColor(hex: 0xD6B25E, alpha: 0.35))
+                }
+            }
+        }
+        let R = Stage.feltR
+        let fm = Look.pbr(felt, 0.96, normal: Look.pixels("feltN") { kit.feltBump }, bump: 0.55, normalTile: (14, 14))
+        // 上面だけUVを貼る円盤
+        var disc = MeshData()
+        let c0 = disc.add(v3(0, 0, 0), v3(0, 1, 0), 0.5, 0.5)
+        for i in 0...96 {
+            let a = Float(i) / 96 * 2 * .pi
+            disc.add(v3(cos(a) * R, 0, sin(a) * R), v3(0, 1, 0), 0.5 + cos(a) * 0.5, 0.5 + sin(a) * 0.5)
+        }
+        for i in 1...UInt32(96) { disc.idx += [c0, i + 1, i] }
+        let top = SCNNode(geometry: Look.geometry(disc, fm))
+        table.addChildNode(top)
+        let gold = Look.pbr(UIColor(hex: 0xC99B45), 0.24, metal: 1)
+        let ring = SCNNode(geometry: SCNTorus(ringRadius: CGFloat(R), pipeRadius: 0.006))
+        ring.geometry?.materials = [gold]
+        table.addChildNode(ring)
+        // 革張りのレール
+        let rail: [(r: Float, y: Float)] = (0...14).map { i in
+            let a = Float.pi * (1 - Float(i) / 14)
+            return (r: R + 0.062 + cos(a) * 0.060, y: 0.004 + sin(a) * 0.036)
+        }.reversed()
+        let leather = Look.pbr(UIColor(hex: 0x2A1610), 0.40, normal: Look.pixels("leather") { kit.leatherBump }, bump: 0.55, normalTile: (30, 2))
+        table.addChildNode(SCNNode(geometry: Look.geometry(Shape.lathe(rail, sides: 96), leather)))
+        let woodM = Look.pbr(UIColor(hex: 0x3A1D10), 0.22)
+        let skirt: [(r: Float, y: Float)] = [(0.30, -0.16), (0.70, -0.13), (0.85, -0.10), (0.872, -0.04), (0.866, 0.004)]
+        table.addChildNode(SCNNode(geometry: Look.geometry(Shape.lathe(skirt, sides: 72), woodM)))
+        let leg: [(r: Float, y: Float)] = [(0.42, -0.78), (0.40, -0.72), (0.16, -0.66), (0.10, -0.45), (0.14, -0.22), (0.32, -0.15)]
+        table.addChildNode(SCNNode(geometry: Look.geometry(Shape.lathe(leg, sides: 36), woodM)))
+
+        // ディーラーボタン
+        let db = SCNCylinder(radius: 0.030, height: 0.009)
+        let face = Look.image("dealer") {
+            Canvas.image(128, 128) { g in
+                g.fill(UIColor(hex: 0xF6F0E2))
+                g.ring(64, 64, 56, 5, UIColor(hex: 0x1A1A1E))
+                g.text("D", 64, 64, Look.serif(74, .black), UIColor(hex: 0x1A1A1E))
+            }
+        }
+        db.materials = [Look.pbr(UIColor(hex: 0xF6F0E2), 0.3), Look.pbr(face, 0.3), Look.pbr(UIColor(hex: 0xF6F0E2), 0.3)]
+        dealerButton.geometry = db
+        dealerButton.isHidden = true
+        props.addChildNode(dealerButton)
+    }
+
+    // MARK: 席
+
+    /// 相手の並び方。自分から見て時計回りに左→右
+    static func angles(_ n: Int) -> [Float] {
+        let deg: [Float]
+        switch n {
+        case ...1: deg = []
+        case 2: deg = [180]
+        case 3: deg = [143, 217]
+        case 4: deg = [120, 180, 240]
+        case 5: deg = [106, 155, 205, 254]
+        case 6: deg = [98, 139, 180, 221, 262]
+        default: deg = [92, 127, 162, 198, 233, 268]    // ロビーの集合写真用
+        }
+        return [0] + deg.map { $0 * .pi / 180 }
+    }
+
+    private func ground(_ seat: Int, _ r: Float, side: Float = 0) -> V3 {
+        guard slots.indices.contains(seat) else { return V3(0, 0, r) }
+        let a = slots[seat].angle
+        let out = V3(-sin(a), 0, cos(a)), right = V3(cos(a), 0, sin(a))
+        return out * r + right * side
+    }
+    private func cardPos(_ s: Int, _ i: Int) -> V3 {
+        let me = s == mySeat
+        return ground(s, me ? 0.485 : 0.56, side: (Float(i) - 0.5) * (me ? 0.10 : 0.062)) + V3(0, 0.0025 + Float(i) * 0.002, 0)
+    }
+    private func betPos(_ s: Int) -> V3 { ground(s, s == mySeat ? 0.335 : 0.405, side: s == mySeat ? 0 : 0.02) }
+    private func stackPos(_ s: Int) -> V3 { ground(s, s == mySeat ? 0.47 : 0.60, side: s == mySeat ? 0.235 : 0.165) }
+    private func buttonPos(_ s: Int) -> V3 { ground(s, s == mySeat ? 0.42 : 0.50, side: s == mySeat ? -0.18 : -0.125) + V3(0, 0.0045, 0) }
+    private static let potPos = V3(0, 0, -0.175)
+    private func boardPos(_ i: Int) -> V3 { V3((Float(i) - 2) * 0.106, 0.003, 0.085) }
+
+    func configure(players: [PlayerInfo], mySeat me: Int) {
+        let key = players.map { "\($0.id)\($0.animal.rawValue)" }.joined() + "#\(me)#\(venueSet?.venue.rawValue ?? -1)"
+        guard key != layoutKey, !players.isEmpty, Look.kit != nil else { return }
+        layoutKey = key
+        generation += 1
+        mySeat = me
+        for s in slots { s.node.removeFromParentNode() }
+        chairs.childNodes.forEach { $0.removeFromParentNode() }
+        clearTable()
+        let ang = Stage.angles(players.count)
+        slots = players.enumerated().map { i, p in
+            let rel = (i - me + players.count) % players.count
+            let a = ang[rel]
+            let n = SCNNode()
+            n.position = SCNVector3(-sin(a) * Stage.seatR, 0, cos(a) * Stage.seatR)
+            n.eulerAngles = SCNVector3(0, Float.pi - a, 0)
+            var rig: CharacterRig?
+            if rel != 0 {
+                rig = CharacterRig(p.animal, order: max(1, 6 - abs(rel * 2 - players.count)))
+                if let r = rig { n.addChildNode(r.root) }
+                n.addChildNode(chair())
+                if let g = drink(i) { chairs.addChildNode(g); g.position = vec(V3(-sin(a), 0, cos(a)) * 0.63 + V3(cos(a), 0, sin(a)) * -0.20) }
+            }
+            scene.rootNode.addChildNode(n)
+            let h = V3(-sin(a) * Stage.seatR, 0.36, cos(a) * Stage.seatR)
+            return Slot(node: n, angle: a, rig: rig, animal: p.animal, head: h)
+        }
+        buildPeek(players[me].animal)
+        if last != nil { last = nil }
+        lookAtCenter(0.01)
+    }
+
+    private func vec(_ p: V3) -> SCNVector3 { SCNVector3(p.x, p.y, p.z) }
+
+    private func chair() -> SCNNode {
+        let n = SCNNode()
+        let v = venueSet?.venue ?? .bar
+        let pad: SCNMaterial, frame: SCNMaterial
+        switch v {
+        case .bar: pad = Look.pbr(UIColor(hex: 0x4A1D14), 0.42); frame = Look.pbr(UIColor(hex: 0x2A150B), 0.35)
+        case .casino: pad = Look.pbr(UIColor(hex: 0x5E0A1A), 0.7); frame = Look.pbr(UIColor(hex: 0xD0A048), 0.25, metal: 1)
+        case .beach: pad = Look.pbr(UIColor(hex: 0xE6DCC6), 0.85); frame = Look.pbr(UIColor(hex: 0x8A6238), 0.7)
+        }
+        if v != .beach, let k = Look.kit { pad.normal.contents = Look.pixels("leather") { k.leatherBump }; pad.normal.intensity = v == .bar ? 0.5 : 0.15; Look.setTile(pad.normal, (4, 4)) }
+        let back = SCNNode(geometry: SCNBox(width: 0.50, height: 0.66, length: 0.08, chamferRadius: 0.04))
+        back.geometry?.materials = [pad]
+        back.position = SCNVector3(0, -0.12, -0.33)
+        back.eulerAngles = SCNVector3(-0.10, 0, 0)
+        let rim = SCNNode(geometry: SCNBox(width: 0.56, height: 0.72, length: 0.05, chamferRadius: 0.025))
+        rim.geometry?.materials = [frame]
+        rim.position = SCNVector3(0, -0.12, -0.355)
+        rim.eulerAngles = back.eulerAngles
+        n.addChildNode(back)
+        n.addChildNode(rim)
+        return n
+    }
+
+    private func drink(_ i: Int) -> SCNNode? {
+        guard let v = venueSet?.venue else { return nil }
+        let n = SCNNode()
+        let glass = Look.pbr(UIColor(white: 0.92, alpha: 0.24), 0.03, metal: 0.1)
+        glass.blendMode = .alpha
+        glass.isDoubleSided = true
+        glass.writesToDepthBuffer = false
+        func lathe(_ p: [(r: Float, y: Float)], _ m: SCNMaterial, order: Int = 0) {
+            let k = SCNNode(geometry: Look.geometry(Shape.lathe(p, sides: 22), m))
+            k.renderingOrder = order
+            n.addChildNode(k)
+        }
+        switch v {
+        case .bar:
+            lathe([(0, 0.008), (0.026, 0.008), (0.028, 0.034), (0, 0.034)], Look.pbr(UIColor(hex: 0xB4600F), 0.05, emission: UIColor(hex: 0x8A3E05), emit: 0.45))
+            lathe([(0, 0), (0.030, 0), (0.033, 0.074), (0.030, 0.074), (0.027, 0.008), (0, 0.008)], glass, order: 300)
+        case .casino:
+            lathe([(0, 0.075), (0.010, 0.080), (0.020, 0.110), (0.021, 0.138), (0, 0.138)], Look.pbr(UIColor(hex: 0xE8C060), 0.05, emission: UIColor(hex: 0xA87820), emit: 0.4))
+            lathe([(0.030, 0), (0.028, 0.003), (0.004, 0.007), (0.0035, 0.066), (0.012, 0.078), (0.022, 0.110), (0.022, 0.160)], glass, order: 300)
+        case .beach:
+            lathe([(0, 0.006), (0.022, 0.006), (0.030, 0.06), (0.031, 0.092), (0, 0.092)], Look.pbr(UIColor(hex: i % 2 == 0 ? 0xE8622A : 0x2AA6B8), 0.08, emission: UIColor(hex: i % 2 == 0 ? 0xB43A10 : 0x0E6A80), emit: 0.4))
+            lathe([(0, 0), (0.026, 0), (0.034, 0.06), (0.035, 0.108)], glass, order: 300)
+            let s = SCNNode(geometry: SCNCylinder(radius: 0.0028, height: 0.15))
+            s.geometry?.materials = [Look.pbr(UIColor(hex: 0xF4F0E6), 0.6)]
+            s.position = SCNVector3(0.010, 0.085, 0)
+            s.eulerAngles = SCNVector3(0, 0, -0.25)
+            n.addChildNode(s)
+            let u = SCNNode(geometry: SCNCone(topRadius: 0, bottomRadius: 0.032, height: 0.014))
+            u.geometry?.materials = [Look.pbr(UIColor(hex: 0xE84A6A), 0.8)]
+            u.position = SCNVector3(-0.022, 0.128, 0)
+            u.eulerAngles = SCNVector3(0, 0, 0.4)
+            n.addChildNode(u)
+        }
+        return n
+    }
+
+    // MARK: 自分の手札(ホールド中だけ)
+
+    private func buildPeek(_ a: Animal) {
+        peekRig.childNodes.forEach { $0.removeFromParentNode() }
+        peekCards = []
+        for i in 0..<2 {
+            let c = CardNode()
+            c.flip.eulerAngles = SCNVector3(0, 0, 0)
+            let s = Float(i) * 2 - 1
+            c.root.position = SCNVector3(s * 0.037, 0, Float(i) * 0.003)
+            c.root.eulerAngles = SCNVector3(-0.10, 0, -s * 0.11)
+            peekRig.addChildNode(c.root)
+            peekCards.append(c)
+        }
+        if let p = Vault.shared.get(a) {
+            for s in [Float(1), Float(-1)] {
+                let hold = SCNNode()
+                hold.scale = SCNVector3(s * 0.95, 0.95, 0.95)
+                let paw = CharacterRig.pawNode(p, order: 30)
+                // 前足を手前から差し込む
+                paw.position = SCNVector3(-0.15, -0.03, -0.27)
+                hold.addChildNode(paw)
+                hold.position = SCNVector3(s * 0.083, -0.062, 0.022)
+                hold.eulerAngles = SCNVector3(1.15, Float.pi * 0 + s * 0.35 + Float.pi, 0)
+                peekRig.addChildNode(hold)
+            }
+        }
+        peekRig.position = SCNVector3(0, -0.42, -0.33)
+        peekRig.isHidden = true
+        // カードと手元を照らす小さな灯り
+        let l = SCNLight()
+        l.type = .omni
+        l.intensity = 260
+        l.color = UIColor(hex: 0xFFE8CC)
+        l.attenuationStartDistance = 0
+        l.attenuationEndDistance = 0.7
+        l.attenuationFalloffExponent = 1
+        let n = SCNNode()
+        n.light = l
+        n.position = SCNVector3(0, 0.18, 0.28)
+        peekRig.addChildNode(n)
+    }
+
+    func peek(_ on: Bool) {
+        let s = last
+        let can = on && (s?.myHole.count ?? 0) == 2 && !(s?.me?.folded ?? true) && (s?.me?.hasCards ?? false)
+        guard can != peeking else { return }
+        peeking = can
+        if can, let h = s?.myHole {
+            peekCards[0].set(h[0]); peekCards[1].set(h[1])
+            peekRig.isHidden = false
+            Sound.shared.play(.card, volume: 0.6)
+            Haptic.tap()
+        }
+        for c in hole[mySeat] ?? [] { c.root.isHidden = can }
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = can ? 0.26 : 0.18
+        SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: can ? .easeOut : .easeIn)
+        peekRig.position = SCNVector3(0, can ? -0.062 : -0.42, can ? -0.33 : -0.33)
+        if quality == .high {
+            camera.focusDistance = can ? 0.34 : 1.7
+            camera.fStop = can ? 5 : 1.1
+        }
+        SCNTransaction.commit()
+        if !can {
+            Task { try? await Task.sleep(nanoseconds: 200_000_000); if !peeking { peekRig.isHidden = true } }
+        }
+    }
+
+    // MARK: カメラ
+
+    private func aim(yaw: Float, pitch: Float, fov: CGFloat, focus: CGFloat, _ t: TimeInterval) {
+        aimYaw = yaw; aimPitch = pitch
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = t
+        SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        camBase.eulerAngles = SCNVector3(Stage.basePitch + pitch + lookPitch, yaw + lookYaw, 0)
+        camera.fieldOfView = fov
+        if quality == .high && !peeking { camera.focusDistance = focus }
+        SCNTransaction.commit()
+    }
+
+    func lookAtCenter(_ t: TimeInterval = 0.9) { aim(yaw: 0, pitch: 0, fov: Stage.baseFov, focus: 1.7, t) }
+
+    /// 相手や場札の方へ視線を寄せる(席は動かない=1人称のまま)
+    private func lookToward(_ p: V3, amount: Float, zoom: CGFloat, _ t: TimeInterval) {
+        let d = p - Stage.eye
+        let yaw = atan2(-d.x, -d.z), flat = (d.x * d.x + d.z * d.z).squareRoot()
+        let pitch = atan2(d.y, flat) - Stage.basePitch
+        aim(yaw: yaw * amount, pitch: pitch * amount, fov: zoom, focus: CGFloat(vlen(d)), t)
+    }
+
+    func lookAround(_ dx: CGFloat, _ dy: CGFloat, ended: Bool) {
+        lookYaw = ended ? 0 : max(-0.7, min(0.7, Float(dx) * 0.0024))
+        lookPitch = ended ? 0 : max(-0.25, min(0.32, Float(dy) * 0.0018))
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = ended ? 0.7 : 0.08
+        camBase.eulerAngles = SCNVector3(Stage.basePitch + aimPitch + lookPitch, aimYaw + lookYaw, 0)
+        SCNTransaction.commit()
+    }
+
+    /// タイトルやロビーでの構図
+    func titleShot() {
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = 1.6
+        SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        camBase.position = SCNVector3(-0.25, 0.60, 1.52)
+        camBase.eulerAngles = SCNVector3(-0.17, 0.17, 0)
+        camera.fieldOfView = 44
+        SCNTransaction.commit()
+    }
+    func playShot() {
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = 1.8
+        SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        camBase.position = vec(Stage.eye)
+        camBase.eulerAngles = SCNVector3(Stage.basePitch, 0, 0)
+        camera.fieldOfView = Stage.baseFov
+        SCNTransaction.commit()
+    }
+
+    private func trackTags() {
+        Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 33_000_000)
+                guard let self else { return }
+                self.updateTags()
+            }
+        }
+    }
+
+    private func updateTags() {
+        guard view.bounds.width > 10 else { return }
+        var out: [Int: CGPoint] = [:]
+        for (i, s) in slots.enumerated() where i != mySeat {
+            let up = s.rig?.headHeight ?? 0.5
+            let q = view.projectPoint(SCNVector3(s.head.x, up, s.head.z))
+            out[i] = CGPoint(x: CGFloat(q.x), y: CGFloat(q.y))
+        }
+        let moved = out.count != tags.count || out.contains { k, v in
+            guard let o = tags[k] else { return true }
+            return abs(o.x - v.x) > 0.7 || abs(o.y - v.y) > 0.7
+        }
+        if moved { tags = out }
+    }
+
+    // MARK: チップ
+
+    private static var chipGeo: [String: SCNCylinder] = [:]
+    static let chipH: Float = 0.0066, chipR: CGFloat = 0.0225
+
+    static func chipStack(_ kind: Int, _ n: Int) -> SCNNode {
+        let key = "\(kind)-\(n)"
+        if let g = chipGeo[key] { return SCNNode(geometry: g) }
+        let g = SCNCylinder(radius: chipR, height: CGFloat(Float(n) * chipH))
+        g.radialSegmentCount = 28
+        let top = Look.pbr(Look.chipTop(kind), 0.42)
+        g.materials = [Look.pbr(Look.chipSide(kind), 0.45, tile: (1, Float(n))), top, top]
+        chipGeo[key] = g
+        return SCNNode(geometry: g)
+    }
+
+    /// 金額をチップの山にする
+    static func pile(_ amount: Int, maxPiles: Int, seed: Int) -> SCNNode {
+        let out = SCNNode()
+        var rest = amount
+        var piles: [(kind: Int, n: Int)] = []
+        for (k, c) in Look.chipColors.enumerated() {
+            var n = rest / c.value
+            // 大きい額面を少し崩して見栄えを出す
+            if n > 1, k + 1 < Look.chipColors.count, piles.count < maxPiles - 1 { n -= 1 }
+            rest -= n * c.value
+            while n > 0 && piles.count < maxPiles { let m = min(n, 12); piles.append((k, m)); n -= m }
+        }
+        if piles.isEmpty && amount > 0 { piles = [(Look.chipColors.count - 1, 1)] }
+        var d = Dice(seed + amount)
+        let spots: [(Float, Float)] = [(0, 0), (0.050, 0.004), (0.025, -0.044), (-0.025, -0.043), (-0.050, 0.004), (0.074, -0.042), (0.0, 0.048)]
+        for (i, p) in piles.enumerated() where i < spots.count {
+            let n = chipStack(p.kind, p.n)
+            n.position = SCNVector3(spots[i].0 + d.range(-0.002, 0.002), Float(p.n) * chipH / 2 + 0.001, spots[i].1 + d.range(-0.002, 0.002))
+            n.eulerAngles = SCNVector3(0, d.range(0, 6), 0)
+            out.addChildNode(n)
+        }
+        return out
+    }
+
+    private func setStack(_ s: Int, _ amount: Int) {
+        guard stackAmount[s] != amount else { return }
+        stackAmount[s] = amount
+        stacks[s]?.removeFromParentNode()
+        stacks[s] = nil
+        guard amount > 0 else { return }
+        let n = Stage.pile(amount, maxPiles: 6, seed: s)
+        n.position = vec(stackPos(s))
+        n.eulerAngles = SCNVector3(0, -slots[s].angle, 0)
+        props.addChildNode(n)
+        stacks[s] = n
+    }
+
+    private func setBet(_ s: Int, _ amount: Int, animated: Bool) {
+        let old = bets[s]
+        bets[s] = nil
+        guard amount > 0, slots.indices.contains(s) else { old?.removeFromParentNode(); return }
+        let n = Stage.pile(amount, maxPiles: 4, seed: s + 9)
+        props.addChildNode(n)
+        bets[s] = n
+        if animated {
+            n.position = vec(stackPos(s) + V3(0, 0.01, 0))
+            let go = SCNAction.move(to: vec(betPos(s)), duration: 0.38)
+            go.timingMode = .easeOut
+            n.runAction(go)
+            old?.runAction(.sequence([.wait(duration: 0.34), .removeFromParentNode()]))
+        } else {
+            n.position = vec(betPos(s))
+            old?.removeFromParentNode()
+        }
+    }
+
+    private func setPot(_ amount: Int) {
+        potNode?.removeFromParentNode()
+        potNode = nil
+        guard amount > 0 else { return }
+        let n = Stage.pile(amount, maxPiles: 7, seed: 77)
+        n.position = vec(Stage.potPos)
+        props.addChildNode(n)
+        potNode = n
+    }
+
+    // MARK: 状態の反映
+
+    private func clearTable() {
+        for c in hole.values.flatMap({ $0 }) + board { c.root.removeFromParentNode() }
+        for n in Array(bets.values) + Array(stacks.values) { n.removeFromParentNode() }
+        hole = [:]; board = []; bets = [:]; stacks = [:]; stackAmount = [:]
+        potNode?.removeFromParentNode()
+        potNode = nil
+        dealerButton.isHidden = true
+    }
+
+    private func clearCards() {
+        for c in hole.values.flatMap({ $0 }) + board { c.root.removeFromParentNode() }
+        hole = [:]; board = []
+    }
+
+    private func deckPos() -> V3 { V3(0.40, 0.02, -0.12) }
+
+    private func makeHole(_ s: Int, _ i: Int) -> CardNode {
+        let c = CardNode()
+        c.root.eulerAngles = SCNVector3(0, -slots[s].angle + (Float(i) - 0.5) * -0.12, 0)
+        c.root.position = vec(cardPos(s, i))
+        props.addChildNode(c.root)
+        hole[s, default: []].append(c)
+        return c
+    }
+
+    private func lookAll(at p: V3, except: Int? = nil) {
+        for (i, s) in slots.enumerated() where i != except { s.rig?.gaze(at: vec(p + V3(0, 0, 0)), in: scene.rootNode, duration: Double.random(in: 0.35...0.7)) }
+    }
+
+    func apply(_ s: Snapshot) {
+        configure(players: s.seats.map(\.player), mySeat: s.mySeat)
+        guard slots.count == s.seats.count else { return }
+        let old = last
+        last = s
+        if old == nil || s.event == .sync || s.hand != old?.hand && s.event != .deal { syncAll(s); return }
+        let gen = generation
+        func later(_ t: Double, _ f: @escaping @MainActor () -> Void) {
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(t * 1_000_000_000))
+                guard let self, self.generation == gen, self.last?.hand == s.hand else { return }
+                f()
+            }
+        }
+
+        switch s.event {
+        case .sync: break
+        case .deal:
+            peek(false)
+            clearCards()
+            for i in slots.indices { bets[i]?.removeFromParentNode() }
+            bets = [:]
+            setPot(0)
+            placeButton(s.dealer, animated: true)
+            lookAtCenter()
+            lookAll(at: V3(0, 0, 0))
+            let n = s.seats.count
+            var k = 0
+            for r in 0..<2 {
+                for j in 1...n {
+                    let t = (s.dealer + j) % n
+                    guard s.seats[t].hasCards else { continue }
+                    let c = makeHole(t, r)
+                    let end = c.root.position, rot = c.root.eulerAngles.y
+                    c.root.position = vec(deckPos())
+                    c.root.opacity = 0
+                    let d = 0.25 + Double(k) * 0.13
+                    let mv = SCNAction.move(to: end, duration: 0.34)
+                    mv.timingMode = .easeOut
+                    c.root.runAction(.sequence([.wait(duration: d), .fadeOpacity(to: 1, duration: 0.02),
+                                                .group([mv, .rotateTo(x: 0, y: CGFloat(rot) + 6.283, z: 0, duration: 0.34)])]))
+                    Sound.shared.play(.card, after: d, volume: 0.55)
+                    k += 1
+                }
+            }
+            for v in s.seats { setStack(v.id, v.chips); if v.bet > 0 { setBet(v.id, v.bet, animated: true) } }
+            Sound.shared.play(.chips, volume: 0.6)
+            let done = 0.6 + Double(k) * 0.13
+            for (i, slot) in slots.enumerated() where i != mySeat && s.seats[i].hasCards {
+                later(done + Double.random(in: 0...0.7)) { slot.rig?.act(.peek) }
+            }
+
+        case .turn:
+            guard let t = s.toAct else { return }
+            if t == mySeat {
+                lookAtCenter(0.7)
+                lookAll(at: Stage.eye)
+                Sound.shared.play(.turn, volume: 0.8)
+                Haptic.tap(.medium)
+            } else {
+                lookToward(slots[t].head, amount: 0.24, zoom: 45, 0.9)
+                lookAll(at: slots[t].head, except: t)
+                slots[t].rig?.gaze(at: vec(V3(0, 0, 0.05)), in: scene.rootNode)
+                slots[t].rig?.act(.think)
+            }
+
+        case .action(let t, let kind, _):
+            let rig = slots[t].rig
+            switch kind {
+            case .fold:
+                rig?.act(.fold)
+                Sound.shared.play(.card)
+                if t == mySeat { peek(false) }
+                for (i, c) in (hole[t] ?? []).enumerated() {
+                    c.root.isHidden = false
+                    let mv = SCNAction.move(to: vec(V3(-0.30 + Float(i) * 0.03, 0.006 + Float(t) * 0.002, -0.20)), duration: 0.45)
+                    mv.timingMode = .easeOut
+                    c.root.runAction(.sequence([.group([mv, .rotateBy(x: 0, y: 2.4, z: 0, duration: 0.45)]), .fadeOpacity(to: 0, duration: 0.3), .removeFromParentNode()]))
+                }
+                hole[t] = nil
+            case .check:
+                rig?.act(.check)
+                Sound.shared.play(.knock)
+            case .call, .bet, .raise:
+                rig?.act(kind == .call ? .call : .bet)
+                Sound.shared.play(kind == .call ? .chips : .manyChips)
+                setBet(t, s.seats[t].bet, animated: true)
+                setStack(t, s.seats[t].chips)
+                if kind != .call { lookAll(at: slots[t].head, except: t) }
+            case .allIn:
+                rig?.act(.allIn)
+                Sound.shared.play(.allIn)
+                Sound.shared.play(.manyChips, after: 0.1)
+                Haptic.tap(.heavy)
+                setBet(t, s.seats[t].bet, animated: true)
+                setStack(t, s.seats[t].chips)
+                lookAll(at: slots[t].head, except: t)
+                if t != mySeat {
+                    lookToward(slots[t].head + V3(0, 0.02, 0), amount: 0.86, zoom: 25, 0.55)
+                    later(1.5) { self.lookAtCenter(0.7) }
+                }
+            }
+
+        case .collect:
+            for (_, n) in bets {
+                let mv = SCNAction.move(to: vec(Stage.potPos), duration: 0.42)
+                mv.timingMode = .easeInEaseOut
+                n.runAction(.sequence([mv, .removeFromParentNode()]))
+            }
+            bets = [:]
+            Sound.shared.play(.manyChips, after: 0.25, volume: 0.7)
+            later(0.40) { self.setPot(s.pot) }
+
+        case .street:
+            let from = board.count
+            lookToward(V3(0, 0, 0.05), amount: 0.55, zoom: s.board.count == 3 ? 41 : 36, 0.6)
+            lookAll(at: V3(0, 0, 0.08))
+            for i in from..<max(from, s.board.count) {
+                let c = CardNode(face: s.board[i])
+                c.root.position = vec(deckPos())
+                props.addChildNode(c.root)
+                board.append(c)
+                let d = 0.10 + Double(i - from) * 0.16
+                let mv = SCNAction.move(to: vec(boardPos(i)), duration: 0.32)
+                mv.timingMode = .easeOut
+                c.root.runAction(.sequence([.wait(duration: d), mv]))
+                let turnUp = SCNAction.rotateTo(x: CGFloat(CardNode.up), y: 0, z: 0, duration: 0.30)
+                turnUp.timingMode = .easeInEaseOut
+                c.flip.runAction(.sequence([.wait(duration: d + 0.32), .group([turnUp, .sequence([.moveBy(x: 0, y: 0.07, z: 0, duration: 0.15), .moveBy(x: 0, y: -0.07, z: 0, duration: 0.15)])])]))
+                Sound.shared.play(.card, after: d)
+                Sound.shared.play(.card, after: d + 0.34, volume: 0.6)
+            }
+
+        case .reveal:
+            peek(false)
+            reveal(s, animated: true)
+            lookAtCenter(0.8)
+            lookAll(at: V3(0, 0, 0))
+
+        case .award(let shares):
+            let real = shares.filter { !$0.isRefund }
+            let winners = Set(real.flatMap(\.winners))
+            if s.seats.contains(where: { !$0.revealed.isEmpty }), let w = real.first?.winners.first {
+                let best = Set(HandRank.bestFive(s.seats[w].revealed + s.board))
+                for (i, c) in board.enumerated() where i < s.board.count {
+                    c.highlight(best.contains(s.board[i]))
+                    if best.contains(s.board[i]) { c.root.runAction(.moveBy(x: 0, y: 0.012, z: 0.014, duration: 0.4)) }
+                }
+                for (seat, cs) in hole { for (i, c) in cs.enumerated() where i < s.seats[seat].revealed.count {
+                    c.highlight(winners.contains(seat) && (seat != w || best.contains(s.seats[seat].revealed[i])))
+                } }
+            }
+            potNode?.removeFromParentNode()
+            potNode = nil
+            for p in shares {
+                for (w, a) in zip(p.winners, p.shares) {
+                    let n = Stage.pile(a, maxPiles: 6, seed: w + 40)
+                    n.position = vec(Stage.potPos)
+                    props.addChildNode(n)
+                    let mv = SCNAction.move(to: vec(stackPos(w)), duration: 0.7)
+                    mv.timingMode = .easeInEaseOut
+                    n.runAction(.sequence([.wait(duration: 0.5), mv, .removeFromParentNode()]))
+                }
+            }
+            Sound.shared.play(.manyChips, after: 0.9)
+            later(1.2) { for v in s.seats { self.setStack(v.id, v.chips) } }
+            if winners.contains(mySeat) { Sound.shared.play(.win, after: 0.3); Haptic.success(); sparkle(V3(0, 0.1, 0.45)) }
+            else if s.me?.hasCards == true { Sound.shared.play(.lose, after: 0.4, volume: 0.8) }
+            for (i, slot) in slots.enumerated() where i != mySeat {
+                if winners.contains(i) { slot.rig?.act(.win); sparkle(slot.head * 0.75) }
+                else if s.seats[i].hasCards { slot.rig?.act(.lose) }
+            }
+            if let w = winners.first(where: { $0 != mySeat }), !winners.contains(mySeat) {
+                lookToward(slots[w].head, amount: 0.45, zoom: 38, 0.9)
+                lookAll(at: slots[w].head, except: w)
+            }
+
+        case .handEnd:
+            clearCards()
+            for v in s.seats { setStack(v.id, v.chips); if v.out { leaveSeat(v.id) } }
+            lookAtCenter(0.8)
+            lookAll(at: V3(0, 0, 0))
+
+        case .gameOver:
+            if let w = s.seats.first(where: { !$0.out })?.id, w != mySeat {
+                lookToward(slots[w].head, amount: 0.8, zoom: 32, 1.6)
+                slots[w].rig?.act(.win)
+            } else {
+                Sound.shared.play(.win)
+            }
+        }
+    }
+
+    /// 脱落した人は席を立つ
+    private func leaveSeat(_ i: Int) {
+        guard let r = slots[i].rig, !r.root.isHidden else { return }
+        let a = SCNAction.group([.moveBy(x: 0, y: -0.05, z: -0.7, duration: 1.2), .fadeOpacity(to: 0, duration: 1.1)])
+        a.timingMode = .easeIn
+        r.root.runAction(.sequence([a, .hide()]))
+    }
+
+    private func reveal(_ s: Snapshot, animated: Bool) {
+        for v in s.seats where v.revealed.count == 2 {
+            guard let cs = hole[v.id], cs.count == 2 else { continue }
+            let me = v.id == mySeat
+            for (i, c) in cs.enumerated() {
+                c.root.isHidden = false
+                c.set(v.revealed[i])
+                // 自分から読みやすいよう、カードを起こしてこちらへ向ける
+                let base = ground(v.id, me ? 0.47 : 0.50)
+                let to = base + V3((Float(i) - 0.5) * 0.102, me ? 0.004 : 0.040, 0)
+                let tilt: Float = me ? 0.12 : 0.85
+                let face = -slots[v.id].angle
+                _ = face
+                if animated {
+                    let mv = SCNAction.move(to: vec(to), duration: 0.45)
+                    mv.timingMode = .easeInEaseOut
+                    let r = SCNAction.rotateTo(x: CGFloat(CardNode.up + tilt), y: 0, z: 0, duration: 0.45)
+                    r.timingMode = .easeInEaseOut
+                    let d = 0.15 * Double(i)
+                    c.root.runAction(.sequence([.wait(duration: d), .group([mv, .rotateTo(x: 0, y: CGFloat(-to.x * 0.35), z: 0, duration: 0.45, usesShortestUnitArc: true)])]))
+                    c.flip.runAction(.sequence([.wait(duration: d), r]))
+                } else {
+                    c.root.position = vec(to)
+                    c.root.eulerAngles = SCNVector3(0, -to.x * 0.35, 0)
+                    c.flip.eulerAngles = SCNVector3(CardNode.up + tilt, 0, 0)
+                }
+            }
+        }
+        if animated { Sound.shared.play(.card); Sound.shared.play(.card, after: 0.18) }
+    }
+
+    private func placeButton(_ s: Int, animated: Bool) {
+        let p = vec(buttonPos(s))
+        if dealerButton.isHidden || !animated {
+            dealerButton.isHidden = false
+            dealerButton.position = p
+        } else {
+            let mv = SCNAction.move(to: p, duration: 0.6)
+            mv.timingMode = .easeInEaseOut
+            dealerButton.runAction(mv)
+        }
+    }
+
+    /// 途中参加・復帰時などに、演出なしで現在の状態へ合わせる
+    private func syncAll(_ s: Snapshot) {
+        clearTable()
+        for v in s.seats {
+            setStack(v.id, v.chips)
+            setBet(v.id, v.bet, animated: false)
+            if v.hasCards { _ = makeHole(v.id, 0); _ = makeHole(v.id, 1) }
+            if v.out, let r = slots[v.id].rig { r.root.isHidden = true }
+        }
+        for (i, c) in s.board.enumerated() {
+            let n = CardNode(face: c)
+            n.root.position = vec(boardPos(i))
+            n.flip.eulerAngles = SCNVector3(CardNode.up, 0, 0)
+            props.addChildNode(n.root)
+            board.append(n)
+        }
+        setPot(s.pot)
+        if s.hand > 0 { placeButton(s.dealer, animated: false) }
+        reveal(s, animated: false)
+        lookAll(at: V3(0, 0, 0))
+        playShot()
+    }
+
+    func reset() {
+        last = nil
+        peek(false)
+        layoutKey = ""
+    }
+
+    private func sparkle(_ p: V3) {
+        let s = SCNParticleSystem()
+        s.particleImage = VenueSet.softDot()
+        s.birthRate = 260
+        s.emissionDuration = 0.35
+        s.loops = false
+        s.particleLifeSpan = 1.5
+        s.particleLifeSpanVariation = 0.7
+        s.particleSize = 0.006
+        s.particleSizeVariation = 0.004
+        s.particleColor = UIColor(hex: 0xFFD070)
+        s.particleVelocity = 0.55
+        s.particleVelocityVariation = 0.35
+        s.emittingDirection = SCNVector3(0, 1, 0)
+        s.spreadingAngle = 42
+        s.acceleration = SCNVector3(0, -0.45, 0)
+        s.blendMode = .additive
+        s.isLightingEnabled = false
+        s.emitterShape = SCNSphere(radius: 0.09)
+        let n = SCNNode()
+        n.position = vec(V3(p.x, 0.10, p.z))
+        n.addParticleSystem(s)
+        scene.rootNode.addChildNode(n)
+        n.runAction(.sequence([.wait(duration: 3.2), .removeFromParentNode()]))
+    }
+}
+
+struct StageView: UIViewRepresentable {
+    let stage: Stage
+    func makeUIView(context: Context) -> SCNView { stage.view }
+    func updateUIView(_ uiView: SCNView, context: Context) {}
+}
+
+// MARK: - 14. 画面
+
+enum Theme {
+    static let gold = Color(red: 0.88, green: 0.72, blue: 0.40)
+    static let paleGold = Color(red: 0.97, green: 0.89, blue: 0.70)
+    static let wine = Color(red: 0.55, green: 0.09, blue: 0.14)
+    static let panel = Color.black.opacity(0.58)
+    static func serif(_ s: CGFloat, _ w: Font.Weight = .bold) -> Font { .system(size: s, weight: w, design: .serif) }
+}
+
+struct GoldButton: ButtonStyle {
+    var filled = true
+    var tint: Color = Theme.gold
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 16, weight: .bold))
+            .foregroundStyle(filled ? Color.black : Theme.paleGold)
+            .padding(.vertical, 11)
+            .padding(.horizontal, 18)
+            .frame(minHeight: 44)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(filled ? AnyShapeStyle(LinearGradient(colors: [Theme.paleGold, tint], startPoint: .top, endPoint: .bottom))
+                                 : AnyShapeStyle(Color.black.opacity(0.5)))
+            )
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(tint.opacity(filled ? 0.9 : 0.55), lineWidth: 1))
+            .opacity(configuration.isPressed ? 0.7 : 1)
+            .contentShape(Rectangle())
+    }
+}
+
+struct PanelBack: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .background(RoundedRectangle(cornerRadius: 14).fill(Theme.panel))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.gold.opacity(0.28), lineWidth: 1))
+    }
+}
+
+extension View {
+    func panel() -> some View { modifier(PanelBack()) }
+}
+
+struct RootScreen: View {
+    @StateObject private var hub = GameHub()
+    @StateObject private var stage = Stage()
+    @AppStorage("bgm") private var bgm = true
+    @AppStorage("sfx") private var sfx = true
+    @AppStorage("bright") private var bright = 0.0
+    @AppStorage("quality") private var quality = Quality.high.rawValue
+    @State private var showSettings = false
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            StageView(stage: stage).ignoresSafeArea()
+            shade.ignoresSafeArea().allowsHitTesting(false)
+            content
+            if stage.loading { LoadingView().transition(.opacity) }
+            if hub.reconnecting { waitCover("ホストに再接続しています…") }
+        }
+        .animation(.easeInOut(duration: 0.5), value: stage.loading)
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showSettings) {
+            SettingsView(bgm: $bgm, sfx: $sfx, bright: $bright, quality: $quality)
+        }
+        .alert("お知らせ", isPresented: Binding(get: { hub.notice != nil && hub.screen != .table }, set: { if !$0 { hub.notice = nil } })) {
+            Button("OK") { hub.notice = nil }
+        } message: { Text(hub.notice ?? "") }
+        .task {
+            applySettings()
+            hub.onSnapshot = { [weak stage] s in stage?.apply(s) }
+            Task { await Sound.shared.prepare() }
+            #if DEBUG
+            await startDemo()
+            #endif
+        }
+        .task(id: sceneKey) { await dress() }
+        .onReceive(settingsKey) { _ in applySettings() }
+        .task(id: "\(bgm)\(sfx)\(bright)\(quality)") { applySettings() }
+        .task(id: phase) {
+            if phase == .active {
+                UIApplication.shared.isIdleTimerDisabled = true
+                Sound.shared.resume()
+                hub.resumed()
+            } else { stage.peek(false) }
+        }
+    }
+
+    private var settingsKey: NotificationCenter.Publisher {
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+    }
+
+    @ViewBuilder private var content: some View {
+        switch hub.screen {
+        case .title: TitleView(hub: hub, openSettings: { showSettings = true })
+        case .join: JoinView(hub: hub)
+        case .lobby: LobbyView(hub: hub)
+        case .table: TableView(hub: hub, stage: stage, openSettings: { showSettings = true })
+        }
+    }
+
+    private var shade: some View {
+        ZStack {
+            if hub.screen != .table {
+                LinearGradient(colors: [.black.opacity(0.80), .black.opacity(0.25), .black.opacity(hub.screen == .lobby ? 0.6 : 0.1)],
+                               startPoint: .leading, endPoint: .trailing)
+            } else {
+                LinearGradient(colors: [.black.opacity(0.55), .clear, .clear, .black.opacity(0.5)], startPoint: .top, endPoint: .bottom)
+            }
+        }
+    }
+
+    private func waitCover(_ s: String) -> some View {
+        ZStack {
+            Color.black.opacity(0.6).ignoresSafeArea()
+            VStack(spacing: 14) {
+                ProgressView().tint(Theme.gold)
+                Text(s).foregroundStyle(.white)
+                Button("やめる") { hub.leave() }.buttonStyle(GoldButton(filled: false))
+            }
+        }
+    }
+
+    // MARK: 舞台の準備
+
+    /// 見た目に影響する要素だけを並べたキー
+    private var sceneKey: String {
+        let cast = hub.players.map { "\($0.id):\($0.animal.rawValue)" }.joined(separator: ",")
+        return "\(hub.screen == .table)|\(hub.rules.venue.rawValue)|\(cast)|\(hub.players.isEmpty ? hub.myAnimal.rawValue : 0)"
+    }
+
+    private func dress() async {
+        if hub.screen == .table {
+            let s = hub.snapshot
+            await stage.prepare(animals: s?.seats.map(\.player.animal) ?? [], venue: hub.rules.venue)
+            if let s = hub.snapshot { stage.reset(); stage.apply(s) }
+            return
+        }
+        var cast = hub.players
+        if cast.isEmpty {
+            let show: [Animal] = [.lion, .fox, .bear, .panther, .wolf]
+            cast = [PlayerInfo(id: "me", name: "", animal: hub.myAnimal)] + show.map { PlayerInfo(id: "\($0)", name: "", animal: $0) }
+        }
+        await stage.prepare(animals: cast.map(\.animal), venue: hub.rules.venue)
+        guard !Task.isCancelled, hub.screen != .table else { return }
+        stage.reset()
+        // ロビーでは自分のキャラクターも見えるよう、カメラを客席側に置く
+        let me = hub.players.isEmpty ? 0 : (cast.firstIndex { $0.id == hub.myID } ?? 0)
+        if hub.players.isEmpty { stage.configure(players: cast, mySeat: 0) } else {
+            let viewer = PlayerInfo(id: "viewer", name: "", animal: hub.myAnimal)
+            var list = [viewer]
+            list += Array(cast[me...]) + Array(cast[..<me])
+            stage.configure(players: Array(list.prefix(7)), mySeat: 0)
+        }
+        stage.titleShot()
+    }
+
+    private func applySettings() {
+        Sound.shared.effectsOn = sfx
+        Sound.shared.musicOn = bgm
+        stage.brightness = Float(bright)
+        let q = Quality(rawValue: quality) ?? .high
+        if stage.quality != q { stage.quality = q }
+    }
+
+    #if DEBUG
+    private func startDemo() async {
+        if let v = Demo.venue {
+            hub.rules.venue = v
+            hub.rules.blindUpEvery = 0
+            hub.openSolo()
+            hub.addCPU(); hub.addCPU()
+            if Demo.screen != "lobby" { hub.startGame() }
+            if Demo.peek {
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                while true { stage.peek(true); try? await Task.sleep(nanoseconds: 300_000_000) }
+            }
+        } else if Demo.screen == "join" { hub.screen = .join }
+    }
+    #endif
+}
+
+struct LoadingView: View {
+    @State private var spin = false
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 18) {
+                HStack(spacing: 16) {
+                    ForEach(Array(["♠", "♥", "♣", "♦"].enumerated()), id: \.offset) { i, s in
+                        Text(s).font(.system(size: 30))
+                            .foregroundStyle(i % 2 == 0 ? Color.white : Color.red)
+                            .opacity(spin ? 1 : 0.2)
+                            .animation(.easeInOut(duration: 0.6).repeatForever().delay(Double(i) * 0.15), value: spin)
+                    }
+                }
+                Text("会場を準備しています").font(Theme.serif(16)).foregroundStyle(Theme.paleGold)
+            }
+        }
+        .onAppear { spin = true }
+    }
+}
+
+// MARK: タイトル
+
+struct TitleView: View {
+    @ObservedObject var hub: GameHub
+    var openSettings: () -> Void
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("ANIMAL").font(Theme.serif(20, .semibold)).kerning(10).foregroundStyle(Theme.gold)
+                Text("HOLD'EM").font(Theme.serif(50, .black)).foregroundStyle(Theme.paleGold)
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                Text("けものたちのテキサスホールデム").font(.system(size: 13)).foregroundStyle(.white.opacity(0.75))
+                    .padding(.bottom, 8)
+                Button { hub.openSolo() } label: { wide("CPUと遊ぶ", "cpu") }.buttonStyle(GoldButton())
+                Button { hub.openRoom() } label: { wide("部屋を作る", "person.3.fill") }.buttonStyle(GoldButton(filled: false))
+                Button { hub.screen = .join } label: { wide("部屋に入る", "number") }.buttonStyle(GoldButton(filled: false))
+                Button { openSettings() } label: { Label("設定", systemImage: "gearshape").font(.system(size: 14)).foregroundStyle(.white.opacity(0.8)).frame(minHeight: 36) }
+            }
+            .frame(width: 270)
+            Spacer()
+        }
+        .padding(.leading, 28)
+        .padding(.vertical, 10)
+    }
+
+    private func wide(_ s: String, _ icon: String) -> some View {
+        HStack { Image(systemName: icon).frame(width: 26); Text(s); Spacer() }.frame(width: 220)
+    }
+}
+
+// MARK: 部屋に入る
+
+struct JoinView: View {
+    @ObservedObject var hub: GameHub
+    @State private var code = ""
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    Button { hub.cancelJoin(); hub.screen = .title } label: { Image(systemName: "chevron.left").frame(width: 20) }
+                        .buttonStyle(GoldButton(filled: false))
+                        .accessibilityLabel("戻る")
+                    Text("部屋に入る").font(Theme.serif(24)).foregroundStyle(Theme.paleGold)
+                }
+                TextField("7文字のコード", text: $code)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .keyboardType(.asciiCapable)
+                    .font(.system(size: 28, weight: .bold, design: .monospaced))
+                    .multilineTextAlignment(.center)
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.6)))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.gold.opacity(0.6)))
+                    .focused($typing)
+                    .submitLabel(.join)
+                    .onSubmit { go() }
+                HStack {
+                    TextField("名前", text: $hub.myName).textFieldStyle(.roundedBorder).frame(width: 150)
+                    Button(hub.connecting ? "接続中…" : "入る") { go() }.buttonStyle(GoldButton()).disabled(hub.connecting)
+                    if hub.connecting { ProgressView().tint(Theme.gold) }
+                }
+                Text("ホストと同じ Wi-Fi(またはテザリング)につないでから、ホストの画面に出ているコードを入れてください。")
+                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(18)
+            .frame(width: 370)
+            .panel()
+            Spacer()
+        }
+        .padding(.leading, 20)
+        .padding(.top, 14)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .onAppear { typing = true }
+    }
+
+    private func go() { typing = false; hub.join(code: code) }
+}
+
+// MARK: ロビー
+
+struct LobbyView: View {
+    @ObservedObject var hub: GameHub
+    private var host: Bool { hub.role != .guest }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            header
+            HStack(alignment: .top, spacing: 12) {
+                ScrollView(showsIndicators: false) { seats }.frame(maxWidth: .infinity)
+                ScrollView(showsIndicators: false) { settings }.frame(maxWidth: .infinity)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Button { hub.leave() } label: { Image(systemName: "chevron.left").frame(width: 20) }
+                .buttonStyle(GoldButton(filled: false))
+                .accessibilityLabel("部屋を出る")
+            if hub.role == .host {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("部屋コード(友達に伝える)").font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
+                    Text(hub.roomCode ?? "準備中…").font(.system(size: 26, weight: .heavy, design: .monospaced)).foregroundStyle(Theme.paleGold)
+                        .textSelection(.enabled)
+                }
+                if let c = hub.roomCode {
+                    ShareLink(item: "アニマル・ホールデムの部屋コード: \(c)") { Image(systemName: "square.and.arrow.up") }
+                        .foregroundStyle(Theme.gold).frame(width: 44, height: 44)
+                }
+            } else {
+                Text(hub.role == .guest ? "ホストの開始を待っています" : "CPUと遊ぶ").font(Theme.serif(22)).foregroundStyle(Theme.paleGold)
+            }
+            Spacer()
+            if host {
+                Button { hub.startGame() } label: { Label("ゲーム開始", systemImage: "play.fill") }
+                    .buttonStyle(GoldButton())
+                    .disabled(hub.players.count < 2)
+                    .opacity(hub.players.count < 2 ? 0.5 : 1)
+            } else { ProgressView().tint(Theme.gold) }
+        }
+    }
+
+    private var seats: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("プレイヤー \(hub.players.count) / \(GameHub.maxPlayers)").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.gold)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible())], spacing: 8) {
+                ForEach(hub.players) { p in seat(p) }
+                if host && hub.players.count < GameHub.maxPlayers {
+                    Button { hub.addCPU() } label: {
+                        Label("CPUを追加", systemImage: "plus").font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.gold)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.gold.opacity(0.5), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
+                            .contentShape(Rectangle())
+                    }
+                }
+            }
+            Divider().overlay(Theme.gold.opacity(0.3))
+            HStack {
+                Text("あなた").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.gold)
+                TextField("名前", text: $hub.myName).textFieldStyle(.roundedBorder).submitLabel(.done)
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
+                ForEach(Animal.allCases) { a in animal(a) }
+            }
+            Text("\(hub.myAnimal.species) — \(hub.myAnimal.tagline)").font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
+        }
+        .padding(12)
+        .panel()
+    }
+
+    private func seat(_ p: PlayerInfo) -> some View {
+        HStack(spacing: 8) {
+            Text(p.animal.emoji).font(.system(size: 26))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(p.name).font(.system(size: 14, weight: .bold)).foregroundStyle(.white).lineLimit(1)
+                Text(p.id == hub.myID ? "あなた" : (p.isCPU ? "CPU" : "友達")).font(.system(size: 11)).foregroundStyle(.white.opacity(0.65))
+            }
+            Spacer(minLength: 0)
+            if host && p.id != hub.myID {
+                Button { hub.remove(p.id) } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundStyle(.white.opacity(0.7)).frame(width: 36, height: 44).contentShape(Rectangle()) }
+                    .accessibilityLabel("\(p.name)を外す")
+            }
+        }
+        .padding(.leading, 8)
+        .frame(minHeight: 50)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(p.id == hub.myID ? 0.16 : 0.08)))
+    }
+
+    private func animal(_ a: Animal) -> some View {
+        let on = hub.myAnimal == a
+        return Button { hub.myAnimal = a } label: {
+            VStack(spacing: 0) {
+                Text(a.emoji).font(.system(size: 24))
+                Text(a.species).font(.system(size: 10)).foregroundStyle(.white.opacity(0.85)).lineLimit(1).minimumScaleFactor(0.7)
+            }
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(RoundedRectangle(cornerRadius: 9).fill(on ? Theme.gold.opacity(0.35) : Color.white.opacity(0.06)))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(on ? Theme.gold : .clear, lineWidth: 1.5))
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(a.species)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private var settings: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(host ? "ゲーム設定" : "ゲーム設定(ホストが決めます)").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.gold)
+            HStack(spacing: 8) { ForEach(Venue.allCases) { v in venue(v) } }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text("スタート時のチップ").font(.system(size: 13)).foregroundStyle(.white)
+                    Spacer()
+                    Text("\(hub.rules.startChips)").font(.system(size: 20, weight: .heavy, design: .rounded)).foregroundStyle(Theme.paleGold)
+                }
+                Slider(value: Binding(get: { Double(hub.rules.startChips) }, set: { hub.rules.startChips = Int($0) }), in: 500...10000, step: 500)
+                    .tint(Theme.gold)
+                let b = hub.rules.blinds(hand: 1)
+                Text("ブラインド \(b.small) / \(b.big) から").font(.system(size: 11)).foregroundStyle(.white.opacity(0.65))
+            }
+            row("ブラインドアップ") {
+                Picker("", selection: $hub.rules.blindUpEvery) {
+                    Text("なし").tag(0); Text("5回ごと").tag(5); Text("10回ごと").tag(10)
+                }
+            }
+            row("持ち時間") {
+                Picker("", selection: $hub.rules.turnSeconds) {
+                    Text("15秒").tag(15); Text("30秒").tag(30); Text("60秒").tag(60); Text("無制限").tag(0)
+                }
+            }
+            row("CPUの強さ") {
+                Picker("", selection: $hub.rules.level) { ForEach(CPULevel.allCases, id: \.self) { Text($0.title).tag($0) } }
+            }
+        }
+        .padding(12)
+        .panel()
+        .disabled(!host)
+    }
+
+    private func row<P: View>(_ t: String, @ViewBuilder _ p: () -> P) -> some View {
+        HStack {
+            Text(t).font(.system(size: 13)).foregroundStyle(.white).frame(width: 112, alignment: .leading)
+            p().pickerStyle(.segmented)
+        }
+    }
+
+    private func venue(_ v: Venue) -> some View {
+        let on = hub.rules.venue == v
+        return Button { hub.rules.venue = v } label: {
+            VStack(spacing: 4) {
+                Image(systemName: v.icon).font(.system(size: 20)).foregroundStyle(on ? Theme.paleGold : .white.opacity(0.7))
+                Text(v.title).font(.system(size: 11, weight: .bold)).foregroundStyle(.white).lineLimit(2).multilineTextAlignment(.center).minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, minHeight: 64)
+            .background(RoundedRectangle(cornerRadius: 10).fill(on ? Theme.wine.opacity(0.75) : Color.white.opacity(0.07)))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(on ? Theme.gold : .clear, lineWidth: 1.5))
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+// MARK: 対戦画面
+
+struct MiniCard: View {
+    let card: Card
+    var width: CGFloat = 30
+    var body: some View {
+        VStack(spacing: -2) {
+            Text(card.rankLabel).font(.system(size: width * 0.62, weight: .heavy, design: .serif))
+            Text(card.suit.symbol).font(.system(size: width * 0.52))
+        }
+        .foregroundStyle(card.suit.isRed ? Color(red: 0.75, green: 0.05, blue: 0.10) : Color(red: 0.08, green: 0.08, blue: 0.12))
+        .frame(width: width, height: width * 1.36)
+        .background(RoundedRectangle(cornerRadius: 4).fill(Color(red: 0.98, green: 0.96, blue: 0.91)))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(card.suit.symbol)\(card.rankLabel)")
+    }
+}
+
+struct TableView: View {
+    @ObservedObject var hub: GameHub
+    @ObservedObject var stage: Stage
+    var openSettings: () -> Void
+    @State private var raising = false
+    @State private var raiseTo = 0.0
+    @State private var askLeave = false
+    @State private var toast: String?
+    @GestureState private var holding = false
+
+    var body: some View {
+        GeometryReader { geo in
+            if let s = hub.snapshot {
+                ZStack {
+                    lookPad
+                    ForEach(s.seats.filter { $0.id != s.mySeat }) { v in tag(v, s, geo) }
+                    VStack(spacing: 6) {
+                        topBar(s)
+                        if let t = toast { Text(t).font(.system(size: 12)).foregroundStyle(.white).padding(8).panel() }
+                        if let r = result(s) { banner(r) }
+                        Spacer()
+                    }
+                    VStack { Spacer(); bottom(s, geo.size) }
+                    if s.event == .gameOver { GameOverView(hub: hub, snapshot: s) }
+                }
+            }
+        }
+        .task(id: holding) { stage.peek(holding) }
+        .task(id: hub.snapshot?.seq) { raising = false }
+        .task(id: hub.notice) {
+            guard let n = hub.notice else { return }
+            toast = n
+            hub.notice = nil
+        }
+        .task(id: toast) {
+            guard toast != nil else { return }
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if !Task.isCancelled { toast = nil }
+        }
+        .confirmationDialog(hub.role == .guest ? "退室しますか?" : "ゲームを終了しますか?", isPresented: $askLeave, titleVisibility: .visible) {
+            Button(hub.role == .guest ? "退室する" : "終了する", role: .destructive) { hub.leave() }
+            Button("続ける", role: .cancel) {}
+        }
+    }
+
+    /// 画面をなぞると見回せる
+    private var lookPad: some View {
+        Color.clear.contentShape(Rectangle()).ignoresSafeArea()
+            .gesture(DragGesture(minimumDistance: 8)
+                .onChanged { stage.lookAround($0.translation.width, $0.translation.height, ended: false) }
+                .onEnded { _ in stage.lookAround(0, 0, ended: true) })
+    }
+
+    private func topBar(_ s: Snapshot) -> some View {
+        HStack(alignment: .top) {
+            Button { askLeave = true } label: { Image(systemName: "xmark").foregroundStyle(.white).frame(width: 44, height: 40).background(Circle().fill(Theme.panel)) }
+                .accessibilityLabel("終了")
+            Spacer()
+            HStack(spacing: 14) {
+                VStack(spacing: 0) {
+                    Text("ポット").font(.system(size: 10)).foregroundStyle(.white.opacity(0.7))
+                    Text("\(s.pot + s.seats.reduce(0) { $0 + $1.bet })").font(.system(size: 20, weight: .heavy, design: .rounded)).foregroundStyle(Theme.paleGold)
+                }
+                .frame(minWidth: 58)
+                HStack(spacing: 4) {
+                    ForEach(0..<5, id: \.self) { i in
+                        if i < s.board.count { MiniCard(card: s.board[i]) } else {
+                            RoundedRectangle(cornerRadius: 4).stroke(Theme.gold.opacity(0.35), lineWidth: 1).frame(width: 30, height: 41)
+                        }
+                    }
+                }
+                VStack(spacing: 0) {
+                    Text("\(s.hand)戦目").font(.system(size: 10)).foregroundStyle(.white.opacity(0.7))
+                    Text("\(s.small)/\(s.big)").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
+                }
+                .frame(minWidth: 58)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .panel()
+            Spacer()
+            Button { openSettings() } label: { Image(systemName: "gearshape.fill").foregroundStyle(.white).frame(width: 44, height: 40).background(Circle().fill(Theme.panel)) }
+                .accessibilityLabel("設定")
+        }
+        .padding(.top, 6)
+        .padding(.horizontal, 6)
+    }
+
+    // MARK: 相手の札
+
+    private func tag(_ v: SeatView, _ s: Snapshot, _ geo: GeometryProxy) -> some View {
+        // 3D側は画面全体の座標なので、セーフエリア分を差し引く
+        let inset = geo.frame(in: .global).origin
+        let p = stage.tags[v.id] ?? CGPoint(x: -500, y: 0)
+        let x = min(max(p.x - inset.x, 52), geo.size.width - 52)
+        let y = min(max(p.y - inset.y, 78), geo.size.height - 120)
+        let turn = s.toAct == v.id && s.event == .turn
+        return VStack(spacing: 2) {
+            if !v.revealed.isEmpty {
+                HStack(spacing: 3) { ForEach(v.revealed, id: \.self) { MiniCard(card: $0, width: 25) } }
+                if let h = v.handName { Text(h).font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.paleGold) }
+            }
+            HStack(spacing: 4) {
+                Text(v.player.name).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                if !v.player.connected { Image(systemName: "wifi.slash").font(.system(size: 9)).foregroundStyle(.orange) }
+            }
+            Text(v.out ? "脱落" : "\(v.chips)").font(.system(size: 14, weight: .heavy, design: .rounded)).foregroundStyle(Theme.paleGold)
+            if let l = v.last { Text(v.bet > 0 && l != .fold ? "\(l.rawValue) \(v.bet)" : l.rawValue).font(.system(size: 10, weight: .bold)).foregroundStyle(color(l)) }
+            else if v.bet > 0 { Text("ブラインド \(v.bet)").font(.system(size: 10)).foregroundStyle(.white.opacity(0.8)) }
+            if turn { TimerBar(deadline: hub.deadline, total: Double(s.rules.turnSeconds)) }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(minWidth: 84)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.62)))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(turn ? Theme.gold : Color.white.opacity(0.12), lineWidth: turn ? 2 : 1))
+        .opacity(v.out ? 0.35 : (v.folded ? 0.6 : 1))
+        .fixedSize()
+        .position(x: x, y: y)
+        .allowsHitTesting(false)
+    }
+
+    private func color(_ k: ActKind) -> Color {
+        switch k {
+        case .fold: return .gray
+        case .check: return .white
+        case .call: return Color(red: 0.5, green: 0.85, blue: 1)
+        case .bet, .raise: return Color(red: 1, green: 0.75, blue: 0.3)
+        case .allIn: return Color(red: 1, green: 0.4, blue: 0.35)
+        }
+    }
+
+    // MARK: 結果
+
+    private func result(_ s: Snapshot) -> String? {
+        guard case .award(let shares) = s.event else { return nil }
+        var sum: [Int: Int] = [:]
+        for p in shares where !p.isRefund { for (w, a) in zip(p.winners, p.shares) { sum[w, default: 0] += a } }
+        return sum.sorted { $0.value > $1.value }.map { k, a in
+            let v = s.seats[k]
+            return "\(k == s.mySeat ? "あなた" : v.player.name)の勝ち +\(a)" + (v.handName.map { "(\($0))" } ?? "")
+        }.joined(separator: "\n")
+    }
+
+    private func banner(_ t: String) -> some View {
+        Text(t).font(Theme.serif(20, .heavy)).foregroundStyle(Theme.paleGold).multilineTextAlignment(.center)
+            .padding(.horizontal, 26).padding(.vertical, 8)
+            .background(Capsule().fill(LinearGradient(colors: [Theme.wine.opacity(0.92), .black.opacity(0.8)], startPoint: .top, endPoint: .bottom)))
+            .overlay(Capsule().stroke(Theme.gold, lineWidth: 1))
+            .transition(.scale.combined(with: .opacity))
+    }
+
+    // MARK: 手元
+
+    private func bottom(_ s: Snapshot, _ size: CGSize) -> some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            mine(s).frame(width: size.width * 0.27, alignment: .leading)
+            Spacer(minLength: 0)
+            holdPad(s)
+            Spacer(minLength: 0)
+            controls(s).frame(width: size.width * 0.40, alignment: .trailing)
+        }
+        .padding(.horizontal, 6)
+        .padding(.bottom, 4)
+    }
+
+    private func mine(_ s: Snapshot) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if let m = s.me {
+                HStack(spacing: 6) {
+                    Text(m.player.animal.emoji).font(.system(size: 22))
+                    Text(m.player.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                }
+                Text("\(m.chips)").font(.system(size: 24, weight: .heavy, design: .rounded)).foregroundStyle(Theme.paleGold)
+                if m.out { Text("脱落 — 観戦中").font(.system(size: 11)).foregroundStyle(.white.opacity(0.75)) }
+                else if m.folded { Text("フォールド").font(.system(size: 11)).foregroundStyle(.gray) }
+                else if m.bet > 0 { Text("ベット中 \(m.bet)").font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.9)) }
+            }
+        }
+        .padding(8)
+        .panel()
+    }
+
+    private func holdPad(_ s: Snapshot) -> some View {
+        let can = s.myHole.count == 2 && s.me?.folded == false
+        return VStack(spacing: 3) {
+            Spacer(minLength: 0)
+            if stage.peeking {
+                Text(HandRank.name(HandRank.score(s.myHole + s.board))).font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.paleGold)
+                    .padding(.horizontal, 10).padding(.vertical, 3).background(Capsule().fill(Color.black.opacity(0.7)))
+            } else if can {
+                Label("長押しで手札を見る", systemImage: "hand.tap.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 6).background(Capsule().fill(Color.black.opacity(0.55)))
+            }
+        }
+        .frame(minWidth: 150, idealWidth: 200, maxWidth: 230)
+        .frame(height: 120)
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 0).updating($holding) { _, st, _ in st = true })
+        .allowsHitTesting(can)
+        .accessibilityLabel("長押しで手札を見る")
+    }
+
+    @ViewBuilder private func controls(_ s: Snapshot) -> some View {
+        if let l = s.legal {
+            VStack(alignment: .trailing, spacing: 6) {
+                if raising { raisePanel(s, l) }
+                TimerBar(deadline: hub.deadline, total: Double(s.rules.turnSeconds)).frame(maxWidth: .infinity)
+                HStack(spacing: 6) {
+                    if !l.canCheck { act("フォールド", nil, Color(white: 0.55)) { hub.act(.fold) } }
+                    act(l.canCheck ? "チェック" : (l.toCall >= (s.me?.chips ?? 0) ? "オールイン" : "コール"), l.canCheck ? nil : "\(l.toCall)", Color(red: 0.45, green: 0.75, blue: 0.62)) {
+                        hub.act(l.canCheck ? .check : .call)
+                    }
+                    if l.canRaise {
+                        if raising {
+                            act(Int(raiseTo) >= l.maxRaiseTo ? "オールイン" : "決定", "\(Int(raiseTo))", Theme.gold) { hub.act(.raise(to: Int(raiseTo))) }
+                        } else {
+                            act(l.currentBet == 0 ? "ベット" : "レイズ", nil, Theme.gold) {
+                                raiseTo = Double(l.minRaiseTo)
+                                if l.minRaiseTo >= l.maxRaiseTo { raiseTo = Double(l.maxRaiseTo) }
+                                raising = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func act(_ t: String, _ sub: String?, _ c: Color, _ f: @escaping () -> Void) -> some View {
+        Button { Haptic.tap(); f() } label: {
+            VStack(spacing: 0) {
+                Text(t).font(.system(size: 15, weight: .bold)).lineLimit(1).minimumScaleFactor(0.7)
+                if let sub { Text(sub).font(.system(size: 13, weight: .heavy, design: .rounded)) }
+            }
+            .foregroundStyle(.black)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(RoundedRectangle(cornerRadius: 11).fill(LinearGradient(colors: [c.opacity(1), c.opacity(0.72)], startPoint: .top, endPoint: .bottom)))
+            .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.white.opacity(0.35), lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+    }
+
+    private func raisePanel(_ s: Snapshot, _ l: LegalActions) -> some View {
+        let pot = s.pot + s.seats.reduce(0) { $0 + $1.bet }
+        let unit = max(5, s.small)
+        func snap(_ v: Int) -> Double { Double(max(l.minRaiseTo, min(l.maxRaiseTo, v / 5 * 5))) }
+        func of(_ f: Double) -> Double { snap(l.currentBet + Int(Double(pot + l.toCall) * f)) }
+        return VStack(spacing: 6) {
+            HStack(spacing: 5) {
+                quick("最小") { raiseTo = Double(l.minRaiseTo) }
+                quick("½") { raiseTo = of(0.5) }
+                quick("¾") { raiseTo = of(0.75) }
+                quick("ポット") { raiseTo = of(1) }
+                quick("全部") { raiseTo = Double(l.maxRaiseTo) }
+            }
+            HStack(spacing: 6) {
+                step("minus") { raiseTo = snap(Int(raiseTo) - unit) }
+                if l.maxRaiseTo > l.minRaiseTo {
+                    Slider(value: Binding(get: { raiseTo }, set: { raiseTo = $0 >= Double(l.maxRaiseTo) - 1 ? Double(l.maxRaiseTo) : snap(Int($0)) }),
+                           in: Double(l.minRaiseTo)...Double(l.maxRaiseTo)).tint(Theme.gold)
+                }
+                step("plus") { raiseTo = snap(Int(raiseTo) + unit) }
+                Button { raising = false } label: { Image(systemName: "xmark").foregroundStyle(.white.opacity(0.8)).frame(width: 34, height: 40).contentShape(Rectangle()) }
+                    .accessibilityLabel("レイズをやめる")
+            }
+        }
+        .padding(8)
+        .panel()
+    }
+
+    private func quick(_ t: String, _ f: @escaping () -> Void) -> some View {
+        Button(action: f) {
+            Text(t).font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.paleGold).frame(maxWidth: .infinity, minHeight: 36)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.12))).contentShape(Rectangle())
+        }
+    }
+    private func step(_ icon: String, _ f: @escaping () -> Void) -> some View {
+        Button(action: f) {
+            Image(systemName: icon).font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.paleGold).frame(width: 38, height: 40)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.12))).contentShape(Rectangle())
+        }
+        .accessibilityLabel(icon == "plus" ? "増やす" : "減らす")
+    }
+}
+
+struct TimerBar: View {
+    let deadline: Date?
+    let total: Double
+    var body: some View {
+        if let d = deadline, total > 0 {
+            TimelineView(.periodic(from: .now, by: 0.2)) { t in
+                let f = max(0, min(1, d.timeIntervalSince(t.date) / total))
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.2))
+                        Capsule().fill(f < 0.25 ? Color.red : Theme.gold).frame(width: g.size.width * f)
+                    }
+                }
+            }
+            .frame(height: 4)
+        }
+    }
+}
+
+struct GameOverView: View {
+    @ObservedObject var hub: GameHub
+    let snapshot: Snapshot
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.35).ignoresSafeArea()
+            VStack(spacing: 10) {
+                Text("ゲーム終了").font(Theme.serif(26, .heavy)).foregroundStyle(Theme.paleGold)
+                ForEach(Array(snapshot.ranking.enumerated()), id: \.offset) { i, n in
+                    HStack(spacing: 12) {
+                        Text("\(i + 1)位").font(.system(size: i == 0 ? 18 : 14, weight: .heavy)).foregroundStyle(i == 0 ? Theme.gold : .white.opacity(0.7)).frame(width: 44, alignment: .trailing)
+                        Text(n).font(.system(size: i == 0 ? 20 : 15, weight: .bold)).foregroundStyle(.white)
+                        Spacer()
+                        if i == 0 { Image(systemName: "crown.fill").foregroundStyle(Theme.gold) }
+                    }
+                }
+                HStack(spacing: 10) {
+                    Button("タイトルへ") { hub.leave() }.buttonStyle(GoldButton(filled: false))
+                    if hub.role != .guest { Button("もう一度") { hub.backToLobby() }.buttonStyle(GoldButton()) }
+                    else { Text("ホストの操作を待っています").font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)) }
+                }
+                .padding(.top, 6)
+            }
+            .padding(20)
+            .frame(width: 340)
+            .panel()
+        }
+    }
+}
+
+struct SettingsView: View {
+    @Binding var bgm: Bool
+    @Binding var sfx: Bool
+    @Binding var bright: Double
+    @Binding var quality: Int
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("サウンド") {
+                    Toggle("BGM・環境音", isOn: $bgm)
+                    Toggle("効果音", isOn: $sfx)
+                }
+                Section("映像") {
+                    HStack { Image(systemName: "sun.min"); Slider(value: $bright, in: -1.5...1.5, step: 0.1); Image(systemName: "sun.max") }
+                        .accessibilityLabel("明るさ")
+                    Picker("画質", selection: $quality) { ForEach(Quality.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) } }
+                    Text("動きが重いときや本体が熱くなるときは「軽め」にしてください。").font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("遊び方") {
+                    Text("画面下の中央を長押ししている間だけ、自分の手札が見えます。画面をなぞると会場を見回せます。最後まで残ると、ルールどおり残った人の手札が公開されます。").font(.footnote)
+                }
+            }
+            .navigationTitle("設定")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("閉じる") { dismiss() } } }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - 15. 起動
+
+final class OrientationKeeper: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask { .landscape }
+}
+
+@main
+struct AnimalHoldemMain: App {
+    @UIApplicationDelegateAdaptor(OrientationKeeper.self) private var keeper
+    var body: some Scene {
+        WindowGroup { RootScreen() }
+    }
+}

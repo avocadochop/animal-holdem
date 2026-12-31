@@ -1,0 +1,59 @@
+name: build
+on:
+  push:
+    branches: [main, "claude/**"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: mkdir -p build && xcodegen
+      - name: Build unsigned app
+        run: |
+          set -o pipefail
+          xcodebuild -project AnimalHoldem.xcodeproj -scheme AnimalHoldem -configuration Release \
+            -sdk iphoneos -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO build | tee build/device.log | tail -5
+          mkdir -p build/Payload
+          cp -r build/dd/Build/Products/Release-iphoneos/AnimalHoldem.app build/Payload/
+          (cd build && zip -qry AnimalHoldem.ipa Payload)
+          ls -lh build/AnimalHoldem.ipa
+      - uses: actions/upload-artifact@v4
+        with: { name: AnimalHoldem-ipa, path: build/AnimalHoldem.ipa }
+      - name: Publish for download
+        if: github.ref == 'refs/heads/main'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release view latest >/dev/null 2>&1 || gh release create latest --title "最新版" --notes "AnimalHoldem.ipa を Sideloadly で iPhone に入れてください。手順は README にあります。"
+          gh release upload latest build/AnimalHoldem.ipa --clobber
+  preview:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: mkdir -p build out && xcodegen
+      - name: Build for simulator
+        run: |
+          set -o pipefail
+          xcodebuild -version | tee out/xcode.txt
+          xcodebuild -project AnimalHoldem.xcodeproj -scheme AnimalHoldem -configuration Debug \
+            -sdk iphonesimulator -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO build > build/sim.log 2>&1 && echo ok > out/result.txt || { echo failed > out/result.txt; exit 1; }
+      - name: Screenshots
+        run: bash .github/shots.sh
+        timeout-minutes: 15
+      - name: Share results on a branch
+        if: always()
+        run: |
+          grep -E "error:|warning:" build/sim.log | sort -u | head -80 > out/issues.txt || true
+          cp -r out /tmp/out && cd /tmp/out
+          git init -q -b "ci-output" . && git add -A
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "result of ${GITHUB_SHA}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}" ci-output

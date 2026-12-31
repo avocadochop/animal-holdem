@@ -1,0 +1,36 @@
+# アプリ本体は AnimalHoldem.swift の1ファイルだけ。これは Xcode プロジェクトを自動生成するための設定。
+name: AnimalHoldem
+options:
+  bundleIdPrefix: com.animalholdem
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGNING_ALLOWED: "NO"
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  AnimalHoldem:
+    type: application
+    platform: iOS
+    sources:
+      - AnimalHoldem.swift
+    info:
+      path: build/Info.plist
+      properties:
+        CFBundleDisplayName: アニマルホールデム
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        NSLocalNetworkUsageDescription: 同じWi-Fiにいる友達とポーカーで対戦するために使います。
+        ITSAppUsesNonExemptEncryption: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.animalholdem.game
