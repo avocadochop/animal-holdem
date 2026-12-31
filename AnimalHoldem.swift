@@ -3208,7 +3208,9 @@ nonisolated enum Venue: Int, Codable, CaseIterable, Sendable, Identifiable {
     /// 自動露出は画面の平均を明るめに揃えるため、夜の会場ほど下げて雰囲気を保つ
     var exposure: CGFloat { [-1.3, -1.4, 0.0][rawValue] }
     /// 手札をのぞくときの紙の明るさ(会場の明るさに合わせる)
-    var peekCard: CGFloat { [0.42, 0.48, 0.58][rawValue] }
+    var peekCard: CGFloat { [0.78, 0.74, 0.60][rawValue] }
+    /// その紙にのる灯りの色
+    var peekTint: Int { [0xFFE6C4, 0xFFEFD8, 0xFFFFFF][rawValue] }
     var icon: String { ["wineglass", "crown", "beach.umbrella"][rawValue] }
 }
 
@@ -5206,10 +5208,11 @@ final class CardNode {
     }
 
     /// 顔の近くで見るとき用: 照明に左右されない一定の明るさにして、必ず読めるようにする
-    func showFlat(_ k: CGFloat) {
+    func showFlat(_ v: Venue) {
         guard let m = front.materials.first else { return }
         m.lightingModel = .constant
-        m.diffuse.intensity = k
+        m.diffuse.intensity = v.peekCard
+        m.multiply.contents = UIColor(hex: v.peekTint)
     }
 
     func highlight(_ on: Bool) {
@@ -5668,7 +5671,7 @@ final class Stage: ObservableObject {
         peeking = can
         if can, let h = s?.myHole {
             peekCards[0].set(h[0]); peekCards[1].set(h[1])
-            peekCards.forEach { $0.showFlat((wantedVenue ?? .bar).peekCard) }
+            peekCards.forEach { $0.showFlat(wantedVenue ?? .bar) }
             peekRig.isHidden = false
             Sound.shared.play(.card, volume: 0.6)
             Haptic.tap()
@@ -5741,7 +5744,7 @@ final class Stage: ObservableObject {
             if quality == .high { camera.focusDistance = focus }
             SCNTransaction.commit()
         }
-        let atCards = turn(to: out * 0.76 + V3(0, 0.15, 0), from: eye)
+        let atCards = turn(to: out * 0.76 + V3(0, 0.215, 0), from: eye)
         fly(eye, atCards, 0.60, 1.1, .easeInEaseOut)
         // 振り返ると、席に残った自分の体と長い首が見える
         let mine = ground(a, Stage.seatR)
@@ -6808,7 +6811,7 @@ struct TableView: View {
         }
         .task(id: toast) {
             guard toast != nil else { return }
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
             if !Task.isCancelled { toast = nil }
         }
         .confirmationDialog(hub.role == .guest ? "退室しますか?" : "ゲームを終了しますか?", isPresented: $askLeave, titleVisibility: .visible) {

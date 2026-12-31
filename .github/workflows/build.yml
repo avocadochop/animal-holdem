@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   ipa:
-    runs-on: macos-26-intel
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -55,6 +55,7 @@ jobs:
             OTHER_SWIFT_FLAGS='$(inherited) -Xfrontend -warn-long-expression-type-checking=1500' build > build/sim.log 2>&1 && echo ok > out/result.txt || { echo failed > out/result.txt; exit 1; }
       - name: Report the compile result
         if: always()
+        continue-on-error: true      # 記録の送信だけが失敗しても撮影は続ける
         run: |
           date -u +"built %T" >> out/time.txt
           grep -E "error:|warning:" build/sim.log | sort -u | head -80 > out/issues.txt || true
