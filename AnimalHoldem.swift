@@ -3206,7 +3206,7 @@ nonisolated enum Venue: Int, Codable, CaseIterable, Sendable, Identifiable {
     var title: String { ["古びたバー", "カジノVIPルーム", "リゾート地の海辺"][rawValue] }
     var subtitle: String { ["灯りを落とした雨の夜、煙とネオン", "摩天楼を見下ろす特別室", "抜ける青空、白い砂浜と碧い海"][rawValue] }
     /// 自動露出は画面の平均を明るめに揃えるため、夜の会場ほど下げて雰囲気を保つ
-    var exposure: CGFloat { [-1.3, -1.4, 1.2][rawValue] }
+    var exposure: CGFloat { [-1.3, -1.4, 0.0][rawValue] }
     /// 手札をのぞくときの紙の明るさ(日なたでは白く飛ぶので抑える)
     var peekCard: CGFloat { [0.78, 0.62, 0.34][rawValue] }
     var icon: String { ["wineglass", "crown", "beach.umbrella"][rawValue] }
@@ -3925,6 +3925,7 @@ final class VenueSet {
             return V3(x, y0 - 0.16 + wet * 0.13 + (Noise.value(x * 0.8 + 50, z * 0.8 + 50, seed: 4) - 0.5) * 0.09 * wet * smooth(0.9, 2.2, abs(x) + abs(z) * 0.4), z)
         }
         let sandM = Look.pbr(tex("sand"), 0.95, normal: tex("sandN"), bump: 0.8, tile: (13, 7))
+        sandM.diffuse.intensity = 0.66      // 日なたで白く飛ばさない
         add(Look.geometry(sand, sandM), sandM, 0, 0, 0)
         // 波打ち際
         let foam = Look.image("foam") {
@@ -6877,7 +6878,7 @@ struct TableView: View {
         .frame(minWidth: 84)
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.62)))
         .overlay(RoundedRectangle(cornerRadius: 9).stroke(turn ? Theme.gold : Color.white.opacity(0.12), lineWidth: turn ? 2 : 1))
-        .opacity(v.out ? 0.35 : (v.folded ? 0.6 : 1))
+        .opacity(v.out ? 0.35 : (v.folded ? 0.72 : 1))
         .fixedSize()
         .position(x: x, y: y)
         .allowsHitTesting(false)

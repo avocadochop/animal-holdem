@@ -62,7 +62,7 @@ jobs:
         env: { TOKEN: "${{ github.token }}", OS: "${{ matrix.os }}" }
       - name: Screenshots
         run: bash .github/shots.sh
-        timeout-minutes: 25
+        timeout-minutes: 35
         env: { TOKEN: "${{ github.token }}", OS: "${{ matrix.os }}" }
       - name: Share results on a branch
         if: always()
