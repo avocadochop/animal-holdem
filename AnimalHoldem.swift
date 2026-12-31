@@ -3910,15 +3910,16 @@ final class Sound {
     private var buffers: [Effect: AVAudioPCMBuffer] = [:]
     private var loops: [Venue: AVAudioPCMBuffer] = [:]
     private var current: Venue?
-    private var ready = false
+    private var preparing = false
+    private var ready = false       // ノードの接続が終わるまで再生してはいけない
     private let format = AVAudioFormat(standardFormatWithSampleRate: Double(Synth.rate), channels: 1)
 
     var effectsOn = true
     var musicOn = true { didSet { music.volume = musicOn ? 0.55 : 0 } }
 
     func prepare() async {
-        guard !ready, let format else { return }
-        ready = true
+        guard !preparing, let format else { return }
+        preparing = true
         try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
         let raw = await Task.detached(priority: .userInitiated) { () -> [[Float]] in
@@ -3935,6 +3936,7 @@ final class Sound {
             engine.connect(n, to: engine.mainMixerNode, format: format)
             pool.append(n)
         }
+        ready = true
         try? engine.start()
         if let v = current { current = nil; ambience(v) }
     }
@@ -3947,6 +3949,7 @@ final class Sound {
     }
 
     private func alive() -> Bool {
+        guard ready else { return false }
         if !engine.isRunning { try? engine.start() }
         return engine.isRunning
     }
@@ -3968,7 +3971,7 @@ final class Sound {
     func ambience(_ v: Venue) {
         guard current != v else { return }
         current = v
-        guard let format, !pool.isEmpty else { return }
+        guard let format, ready else { return }
         Task {
             if loops[v] == nil {
                 let raw = await Task.detached(priority: .utility) { Synth.ambience(v) }.value
