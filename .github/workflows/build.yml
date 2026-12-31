@@ -34,8 +34,12 @@ jobs:
         run: |
           gh release view latest >/dev/null 2>&1 || gh release create latest --title "最新版" --notes "AnimalHoldem.ipa を Sideloadly で iPhone に入れてください。手順は README にあります。"
           gh release upload latest build/AnimalHoldem.ipa --clobber
+  # GitHub の Mac は混みやすいので、ARM と Intel の両方に出して先に空いた方を使う
   preview:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-latest, macos-26-intel] }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -56,5 +60,5 @@ jobs:
           grep -E "error:|warning:" build/sim.log | sort -u | head -80 > out/issues.txt || true
           cp -r out /tmp/out && cd /tmp/out
           git init -q -b "ci-output" . && git add -A
-          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "result of ${GITHUB_SHA}"
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "result of ${GITHUB_SHA} on ${{ matrix.os }}"
           git push -qf "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}" ci-output
