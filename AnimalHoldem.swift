@@ -3207,8 +3207,8 @@ nonisolated enum Venue: Int, Codable, CaseIterable, Sendable, Identifiable {
     var subtitle: String { ["灯りを落とした雨の夜、煙とネオン", "摩天楼を見下ろす特別室", "抜ける青空、白い砂浜と碧い海"][rawValue] }
     /// 自動露出は画面の平均を明るめに揃えるため、夜の会場ほど下げて雰囲気を保つ
     var exposure: CGFloat { [-1.3, -1.4, 0.0][rawValue] }
-    /// 手札をのぞくときの紙の明るさ(日なたでは白く飛ぶので抑える)
-    var peekCard: CGFloat { [0.78, 0.62, 0.34][rawValue] }
+    /// 手札をのぞくときの紙の明るさ(会場の明るさに合わせる)
+    var peekCard: CGFloat { [0.42, 0.48, 0.58][rawValue] }
     var icon: String { ["wineglass", "crown", "beach.umbrella"][rawValue] }
 }
 
@@ -5205,8 +5205,12 @@ final class CardNode {
         front.materials = [m]
     }
 
-    /// 顔の近くで見るときの紙の明るさ
-    func dim(_ k: CGFloat) { front.materials.first?.diffuse.intensity = k }
+    /// 顔の近くで見るとき用: 照明に左右されない一定の明るさにして、必ず読めるようにする
+    func showFlat(_ k: CGFloat) {
+        guard let m = front.materials.first else { return }
+        m.lightingModel = .constant
+        m.diffuse.intensity = k
+    }
 
     func highlight(_ on: Bool) {
         guard let m = front.materials.first else { return }
@@ -5631,8 +5635,14 @@ final class Stage: ObservableObject {
                 paw.position = SCNVector3(-0.15, -0.03, -0.27)
                 hold.addChildNode(paw)
                 hold.position = SCNVector3(s * 0.083, -0.062, 0.022)
-                hold.eulerAngles = SCNVector3(1.15, Float.pi * 0 + s * 0.35 + Float.pi, 0)
-                peekRig.addChildNode(hold)
+                hold.eulerAngles = SCNVector3(0, s * 0.35 + Float.pi, 0)
+                // 内向きにひねってから手前へ起こす(1つの角度指定だと掛かる順番が逆になり、前足がカードを隠す)
+                let tilt = SCNNode()
+                tilt.position = hold.position
+                hold.position = SCNVector3(0, 0, 0)
+                tilt.eulerAngles = SCNVector3(1.15, 0, 0)
+                tilt.addChildNode(hold)
+                peekRig.addChildNode(tilt)
             }
         }
         peekRig.position = SCNVector3(0, -0.42, -0.33)
@@ -5658,7 +5668,7 @@ final class Stage: ObservableObject {
         peeking = can
         if can, let h = s?.myHole {
             peekCards[0].set(h[0]); peekCards[1].set(h[1])
-            peekCards.forEach { $0.dim((wantedVenue ?? .bar).peekCard) }
+            peekCards.forEach { $0.showFlat((wantedVenue ?? .bar).peekCard) }
             peekRig.isHidden = false
             Sound.shared.play(.card, volume: 0.6)
             Haptic.tap()
