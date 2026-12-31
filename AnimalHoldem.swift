@@ -966,12 +966,14 @@ nonisolated enum Animal: Int, Codable, CaseIterable, Sendable, Identifiable {
     var id: Int { rawValue }
     var emoji: String { ["🐻", "🦊", "🐺", "🐯", "🐼", "🐰", "🦁", "🐈‍⬛"][rawValue] }
     var species: String { ["クマ", "キツネ", "オオカミ", "トラ", "パンダ", "ウサギ", "ライオン", "クロヒョウ"][rawValue] }
-    var nickname: String { ["バロン", "ルナール", "グレイ", "タイガ", "リンリン", "ミミ", "レオ", "ノワール"][rawValue] }
+    var nickname: String { ["バロン", "ルージュ", "グレイ", "タイガ", "リンリン", "ミミ", "レオ", "ノワール"][rawValue] }
     var tagline: String {
-        ["動じない重鎮。良い手だけを待つ", "口八丁の勝負師。ブラフの名手", "冷静な一匹狼。隙を逃さない",
-         "攻めて攻めて攻め抜く猛者", "のんびり屋。つい勝負を見届けがち", "臆病に見えて、ここぞで跳ねる",
-         "王者の風格。大きく賭ける", "闇に潜む読みの達人"][rawValue]
+        ["片眼鏡の老紳士。良い手だけを待つ", "真紅の女勝負師。ブラフの名手", "片目に傷を持つ一匹狼。隙を逃さない",
+         "傷だらけの成り上がり。攻め抜く", "のんびり屋の看板娘。つい勝負を見届けがち", "臆病に見えて、ここぞで跳ねる令嬢",
+         "冠をいただく王者。大きく賭ける", "宝石をまとう闇の女王。読みの達人"][rawValue]
     }
+    var female: Bool { [.fox, .panda, .rabbit, .panther].contains(self) }
+    var sex: String { female ? "♀" : "♂" }
     var person: Personality {
         switch self {
         case .bear: return Personality(tight: 0.75, aggression: 0.40, bluff: 0.04)
@@ -998,6 +1000,7 @@ nonisolated struct HeadDesign: Sendable {
     var lidUp: Float = -0.34         // 上まぶたの開き(0に近いほど半目)
     var lidLow: Float = 0.52
     var lidRoll: Float = 0.10        // 目尻のつり上がり
+    var scars: [[V3]] = []           // 傷あと(左右非対称)
     var nose = V3(0, -0.08, 1.5)
     var noseSize = V3(0.17, 0.12, 0.12)
     var noseColor = V3(0.03, 0.025, 0.025)
@@ -1076,11 +1079,15 @@ nonisolated enum Zoo {
             let tip = fox ? v3(0.66, 1.48, -0.16) : v3(0.58, 1.34, -0.14)
             bone(v3(0.50, 0.62, -0.14), tip, 0.31, 0.035, 0.14, m: true)
             bone(v3(0.52, 0.66, 0.12), mixv(v3(0.52, 0.66, 0.12), tip + v3(0, 0, 0.16), 0.80), 0.19, 0.03, 0.05, m: true, tag: 1, cut: true)
+            if !fox {
+                ball(v3(-0.86, 1.02, -0.12), v3(0.13, 0.07, 0.30), 0.03, rot: v3(0, 0, 28), cut: true)    // 欠けた耳
+                h.scars = [[v3(-0.20, 0.52, 0.80), v3(-0.30, 0.30, 0.86), v3(-0.38, 0.05, 0.84), v3(-0.46, -0.22, 0.66)]]
+            }
             h.eye = v3(0.33, 0.11, 0.76); h.eyeR = 0.118; h.eyeTurn = 22
             h.slitPupil = fox; h.pupil = fox ? 0.42 : 0.46
             h.lidUp = fox ? -0.22 : -0.26; h.lidRoll = 0.24
             h.fur = fox ? 0.15 : 0.19
-            h.lidColor = fox ? rgb(0x241009) : rgb(0x1C1B1C)
+            h.lidColor = fox ? rgb(0x5A1A24) : rgb(0x1C1B1C)
             h.pawColor = fox ? rgb(0x1E1210) : rgb(0x6B6864)
         case .tiger, .lion, .panther:
             let dark = a == .panther, lion = a == .lion
@@ -1101,6 +1108,12 @@ nonisolated enum Zoo {
                 ball(v3(0, 0.84, 0.06), v3(0.50, 0.30, 0.40), 0.22, tag: 3)
                 h.lo = v3(-1.7, -1.7, -1.35); h.hi = v3(1.7, 1.65, 1.6)
             }
+            if a == .tiger {
+                h.scars = [[v3(0.40, -0.02, 0.92), v3(0.56, -0.20, 0.78), v3(0.70, -0.40, 0.52)],
+                           [v3(0.52, -0.02, 0.84), v3(0.68, -0.18, 0.66), v3(0.78, -0.32, 0.46)]]
+            } else if lion {
+                h.scars = [[v3(-0.24, 0.24, 0.98), v3(-0.02, 0.16, 1.10), v3(0.22, 0.02, 1.02)]]
+            }
             h.eye = v3(0.35, 0.11, 0.82); h.eyeR = 0.128; h.eyeTurn = 16
             h.nose = v3(0, -0.03, 1.31); h.noseSize = v3(0.15, 0.095, 0.09)
             h.noseColor = dark ? rgb(0x0C0A0B) : rgb(0x8A4A44)
@@ -1109,7 +1122,7 @@ nonisolated enum Zoo {
             h.pupil = 0.44
             h.lidUp = -0.24; h.lidRoll = 0.20
             h.fur = dark ? 0.085 : 0.12
-            h.lidColor = rgb(0x120D0B)
+            h.lidColor = dark ? rgb(0x0F4A3A) : rgb(0x120D0B)
             h.pawColor = dark ? rgb(0x17161A) : (lion ? rgb(0xB9864B) : rgb(0xC8702A))
         case .rabbit:
             ball(v3(0, 0.05, -0.08), v3(0.80, 0.78, 0.86), 0.1)
@@ -1130,7 +1143,7 @@ nonisolated enum Zoo {
             h.hi = v3(1.45, 2.4, 1.45)
             h.bigEar = true
             h.headScale = 0.94
-            h.lidColor = rgb(0x4A372E)
+            h.lidColor = rgb(0x6E4A46)
             h.pawColor = rgb(0xEFE8DE)
         }
         return h
@@ -1216,8 +1229,21 @@ nonisolated enum Zoo {
         }
         // 目のふち
         if a != .panda { c = mixv(h.lidColor, c, smooth(h.eyeR * 1.05, h.eyeR * 1.45, eyeD)) }
+        // 傷あと: 毛が抜けて地肌が見える
+        c = mixv(rgb(0x8A544C), c, smooth(0.022, 0.065, scarDistance(p, h)))
         // 個体差のような微妙なムラ
         return c * (1 + grain * 0.18)
+    }
+
+    static func scarDistance(_ p: V3, _ h: HeadDesign) -> Float {
+        var best: Float = 9
+        for s in h.scars {
+            for (a, b) in zip(s, s.dropFirst()) {
+                let ab = b - a, t = clamp01(vdot(p - a, ab) / max(1e-5, vdot(ab, ab)))
+                best = min(best, vlen(p - a - ab * t))
+            }
+        }
+        return best
     }
 
     /// 毛の長さの倍率
@@ -1225,6 +1251,7 @@ nonisolated enum Zoo {
         let q = V3(abs(p.x), p.y, p.z)
         var f = smooth(h.eyeR * 0.95, h.eyeR * 2.4, vlen(q - h.eye))
         f *= smooth(h.noseSize.x * 1.0, h.noseSize.x * 3.6, vlen(q - h.nose))
+        f *= smooth(0.03, 0.13, scarDistance(p, h))
         if tag == 2 { f *= 0.55 }
         if tag == 1 { f *= 0.5 }
         if h.bigEar && p.y > 0.8 { f *= 0.4 }
@@ -1241,6 +1268,225 @@ nonisolated enum Zoo {
         var d = vnorm(V3(p.x * 0.75, p.y * 0.35 - 0.38, -0.8))
         if p.y > 0.9 { d = vnorm(V3(p.x * 0.3, 0.8, -0.3)) }
         return d - n * vdot(d, n)
+    }
+}
+
+/// 装身具の1パーツ
+nonisolated struct Gear: Sendable {
+    enum Place: Int, Sendable { case head = 0, lids, body, rightArm, leftArm }
+    var place: Place
+    var mesh: MeshData
+    var color: Int
+    var rough: Float
+    var metal: Float
+    var glow: Float = 0
+    var alpha: Float = 1
+}
+
+nonisolated extension Shape {
+    static func ball(_ c: V3, _ r: V3, seg: Int = 8) -> MeshData {
+        var m = eyeball(seg)
+        for i in 0..<m.count {
+            let p = m.p(i) * r + c, n = vnorm(m.n(i) / r)
+            m.pos[i * 3] = p.x; m.pos[i * 3 + 1] = p.y; m.pos[i * 3 + 2] = p.z
+            m.nrm[i * 3] = n.x; m.nrm[i * 3 + 1] = n.y; m.nrm[i * 3 + 2] = n.z
+        }
+        return m
+    }
+    static func basis(_ axis: V3) -> (V3, V3) {
+        let s = vnorm(vcross(axis, abs(axis.y) > 0.9 ? V3(1, 0, 0) : V3(0, 1, 0)))
+        return (s, vcross(axis, s))
+    }
+    static func ring(_ c: V3, axis: V3, _ R: Float, _ r: Float, seg: Int = 36) -> MeshData {
+        let (s, u) = basis(vnorm(axis))
+        let pts = (0...seg).map { i -> V3 in let a = Float(i) / Float(seg) * 2 * .pi; return c + (s * cos(a) + u * sin(a)) * R }
+        return tube(pts, radius: { _ in r }, sides: 8)
+    }
+    /// 軸の向きに置いた円盤
+    static func disc(_ c: V3, axis: V3, _ r: Float, _ h: Float, seg: Int = 28) -> MeshData {
+        let ax = vnorm(axis), (s, u) = basis(ax)
+        var m = lathe([(0, 0), (r, 0), (r, h * 0.8), (r * 0.93, h), (0, h)], sides: seg)
+        for i in 0..<m.count {
+            let p = m.p(i), n = m.n(i)
+            let q = c + s * p.x + ax * p.y - u * p.z, k = s * n.x + ax * n.y - u * n.z
+            m.pos[i * 3] = q.x; m.pos[i * 3 + 1] = q.y; m.pos[i * 3 + 2] = q.z
+            m.nrm[i * 3] = k.x; m.nrm[i * 3 + 1] = k.y; m.nrm[i * 3 + 2] = k.z
+        }
+        return m
+    }
+}
+
+/// 傷・宝飾品・時計などを仕立てる
+nonisolated enum Jeweler {
+    static let gold = 0xE8B64C, rose = 0xE0A080, steel = 0xB8C0C8, pearl = 0xF6EEE4, ruby = 0xB00D24, jade = 0x2E9C6A, emerald = 0x0B8F5E
+
+    static func make(_ a: Animal, _ d: HeadDesign, head: Clay, body: Clay, bulk b: Float) -> [Gear] {
+        var out: [Gear] = []
+        func add(_ p: Gear.Place, _ m: MeshData, _ color: Int, _ rough: Float = 0.2, _ metal: Float = 1, glow: Float = 0, alpha: Float = 1) {
+            out.append(Gear(place: p, mesh: m, color: color, rough: rough, metal: metal, glow: glow, alpha: alpha))
+        }
+        // 傷の盛り上がり
+        for s in d.scars {
+            var pts: [V3] = []
+            for (p, q) in zip(s, s.dropFirst()) { for i in 0..<6 { pts.append(head.snap(mixv(p, q, Float(i) / 6), lift: -0.002)) } }
+            if let e = s.last { pts.append(head.snap(e, lift: -0.002)) }
+            add(.head, Shape.tube(pts, radius: { 0.012 * sin(max(0.12, min(0.95, $0)) * .pi) + 0.003 }, sides: 6), 0x9C6058, 0.6, 0)
+        }
+        // まつげ(まぶたと一緒に動く)
+        if a.female {
+            var m = MeshData()
+            for k in 0..<7 {
+                let t = Float(k) / 6 * 2 - 1, an = t * 1.05
+                let e = V3(sin(an), 0.03, cos(an)), o = V3(sin(an * 1.25), 0, cos(an * 1.1))
+                m.append(Shape.tube([e, e + o * 0.20 + V3(0, -0.02, 0), e + o * 0.38 + V3(t * 0.08, 0.10, 0), e + o * 0.48 + V3(t * 0.14, 0.24, 0)],
+                                    radius: { 0.042 * (1.05 - $0) }, sides: 5))
+            }
+            add(.lids, m, 0x0A0708, 0.5, 0)
+        }
+        /// 首から胸へ垂れる線
+        func necklace(_ yTop: Float, _ drop: Float, _ lift: Float, _ n: Int = 40) -> [V3] {
+            (0...n).map { i in
+                let f = -Float.pi + 2 * .pi * Float(i) / Float(n)
+                return body.snap(V3(0.13 * b * sin(f), yTop - drop * (0.5 + 0.5 * cos(f)), -0.095 + 0.14 * b * cos(f)), lift: lift)
+            }
+        }
+        func chest(_ x: Float, _ y: Float, _ lift: Float) -> V3 { body.snap(V3(x, y, 0.06 * b), lift: lift) }
+        func gem(_ p: Gear.Place, _ c: V3, _ r: Float, _ color: Int, _ s: Float = 1) {
+            add(p, Shape.ball(c, V3(r, r * 1.25, r * 0.7) * s, seg: 6), color, 0.06, 0.15, glow: 0.25)
+            add(p, Shape.ring(c, axis: V3(0, 0, 1), r * 1.12 * s, r * 0.18 * s, seg: 20), gold)
+        }
+        let elbow = V3(0.285 * b, 0.015, 0.02), wrist = V3(0.150, 0.035, 0.185), along = vnorm(wrist - elbow)
+        func watch(_ case_: Int, _ strap: Int, _ size: Float, strapMetal: Float) {
+            let c = wrist + along * 0.022
+            let up = vnorm(V3(0, 1, 0) - along * along.y), (sd, _) = (vcross(along, up), 0)
+            for k in [-1.0, 0, 1.0] as [Float] { add(.leftArm, Shape.ring(c + along * (k * 0.006 * size), axis: along, 0.0495, 0.0052), strap, strapMetal > 0 ? 0.25 : 0.5, strapMetal) }
+            let f = c + up * 0.049
+            add(.leftArm, Shape.disc(f, axis: up, 0.0235 * size, 0.0085), case_, 0.16)
+            add(.leftArm, Shape.disc(f + up * 0.0084, axis: up, 0.0195 * size, 0.0008), 0x10131C, 0.15, 0.1)
+            let z = f + up * 0.0098
+            for h in 0..<12 {
+                let q = Float(h) / 12 * 2 * .pi, r = 0.0165 * size
+                add(.leftArm, Shape.ball(z + (sd * sin(q) + along * cos(q)) * r, V3(0.0011, 0.0007, 0.0011) * size, seg: 4), 0xF2E6C4, 0.3, 0.3, glow: 0.3)
+            }
+            for (q, l) in [(Float(-1.0), Float(0.010)), (1.05, 0.0145)] {
+                add(.leftArm, Shape.tube([z, z + (sd * sin(q) + along * cos(q)) * l * size], radius: { _ in 0.0009 * size }, sides: 5), 0xF2E6C4, 0.3, 0.3, glow: 0.3)
+            }
+        }
+        func fingerRing(_ color: Int, _ stone: Int?) {
+            let c = wrist + V3(-0.0145, -0.012, 0.120)
+            add(.rightArm, Shape.ring(c, axis: V3(-0.17, -0.35, 1), 0.0235, 0.0040, seg: 24), color)
+            if let s = stone { add(.rightArm, Shape.ball(c + V3(0, 0.026, 0.006), V3(0.0085, 0.006, 0.0085), seg: 6), s, 0.06, 0.1, glow: 0.3) }
+        }
+        func bangle(_ color: Int, _ k: Float, _ r: Float, _ metal: Float, _ rough: Float) {
+            add(.rightArm, Shape.ring(wrist + along * k, axis: along + V3(0, 0.12, 0), 0.0515, r), color, rough, metal)
+        }
+        func earring(_ p: V3, both: Bool = true, _ f: (V3, Float) -> Void) {
+            for s in both ? [Float(1), -1] : [Float(1)] {
+                let q = head.snap(p, lift: 0.02)
+                f(V3(q.x * s, q.y, q.z), s)
+            }
+        }
+
+        switch a {
+        case .bear:
+            // 片眼鏡と鎖
+            let t = d.eyeTurn * .pi / 180, ax = V3(sin(t), 0.02, cos(t))
+            let c = head.snap(d.eye) + ax * 0.13
+            add(.head, Shape.ring(c, axis: ax, 0.215, 0.020, seg: 44), gold, 0.16)
+            add(.head, Shape.disc(c - ax * 0.004, axis: ax, 0.205, 0.006), 0xDDEBF0, 0.02, 0, alpha: 0.16)
+            let from = c + V3(0.20, -0.06, -0.05)
+            add(.head, Shape.tube((0...14).map { i in let u = Float(i) / 14; return from + V3(0.42 * u, -0.62 * sin(u * .pi * 0.62), -0.40 * u) }, radius: { _ in 0.010 }, sides: 5), gold)
+            // 懐中時計の鎖
+            add(.body, Shape.tube((0...18).map { i in let u = Float(i) / 18; return chest((-0.005 - 0.085 * u) * b, -0.055 - 0.035 * sin(u * .pi), 0.004) }, radius: { _ in 0.0024 }, sides: 6), gold)
+            fingerRing(gold, ruby)
+        case .fox:
+            earring(v3(0.66, 0.52, 0.02)) { p, s in add(.head, Shape.ring(p + V3(0.05 * s, -0.17, 0.02), axis: V3(1, 0, 0.55 * s), 0.15, 0.020, seg: 32), gold) }
+            for y in [Float(0.196), 0.206] { add(.body, Shape.tube(necklace(y, 0.028, 0.006), radius: { _ in 0.0042 }, sides: 8), gold) }
+            gem(.body, chest(0, 0.158, 0.010), 0.0125, ruby)
+            bangle(gold, 0.012, 0.0032, 1, 0.18); bangle(gold, 0.022, 0.0032, 1, 0.18); bangle(rose, 0.032, 0.0032, 1, 0.2)
+            fingerRing(gold, ruby)
+        case .wolf:
+            earring(v3(0.74, 0.98, 0.02), both: false) { p, _ in add(.head, Shape.ring(p, axis: V3(0.3, 1, 0), 0.075, 0.018, seg: 24), steel) }
+            watch(steel, steel, 1.12, strapMetal: 1)
+            fingerRing(steel, nil)
+        case .tiger:
+            add(.body, Shape.tube(necklace(0.205, 0.075, 0.007, 60), radius: { 0.0060 + 0.0014 * sin($0 * 260) }, sides: 8), gold, 0.18)
+            add(.body, Shape.disc(chest(0, 0.112, 0.007), axis: V3(0, 0.25, 1), 0.019, 0.005), gold, 0.18)
+            earring(v3(0.92, 0.84, 0.0), both: false) { p, _ in add(.head, Shape.ring(p, axis: V3(0.2, 1, 0), 0.085, 0.022, seg: 24), gold) }
+            watch(gold, gold, 1.2, strapMetal: 1)
+            fingerRing(gold, 0x111114)
+        case .panda:
+            // 耳元の花
+            let c = head.snap(v3(0.62, 0.72, 0.28), lift: 0.05)
+            let ax = vnorm(V3(0.5, 0.35, 0.8)), (s, u) = Shape.basis(ax)
+            for (n, r, k) in [(6, 0.20, 0xC8142A), (5, 0.12, 0xE8405A)] as [(Int, Float, Int)] {
+                var m = MeshData()
+                for i in 0..<n {
+                    let q = Float(i) / Float(n) * 2 * .pi + r * 4
+                    m.append(Shape.ball(c + (s * cos(q) + u * sin(q)) * r + ax * (0.10 - r * 0.4), V3(0.13, 0.13, 0.055) * (0.6 + r * 2.4), seg: 6))
+                }
+                add(.head, m, k, 0.6, 0)
+            }
+            add(.head, Shape.ball(c + ax * 0.12, V3(0.055, 0.055, 0.055), seg: 6), 0xF2C84A, 0.5, 0)
+            earring(v3(0.98, 0.42, 0.10)) { p, s in
+                add(.head, Shape.ball(p + V3(0.03 * s, -0.10, 0.04), V3(0.028, 0.028, 0.028), seg: 6), gold)
+                add(.head, Shape.ball(p + V3(0.03 * s, -0.24, 0.04), V3(0.065, 0.095, 0.065), seg: 8), jade, 0.12, 0.05, glow: 0.15)
+            }
+            bangle(jade, 0.022, 0.0085, 0.05, 0.12)
+        case .rabbit:
+            // 耳の付け根のリボン
+            let c = head.snap(v3(0.42, 0.86, 0.10), lift: 0.06)
+            var bow = MeshData()
+            for s in [Float(1), -1] {
+                bow.append(Shape.ball(c + V3(0.17 * s, 0.02, 0), V3(0.16, 0.12, 0.06), seg: 8))
+                bow.append(Shape.ball(c + V3(0.11 * s, -0.17, 0.0), V3(0.05, 0.13, 0.03), seg: 6))
+            }
+            bow.append(Shape.ball(c + V3(0, 0, 0.03), V3(0.055, 0.065, 0.06), seg: 6))
+            add(.head, bow, 0xD8506E, 0.45, 0)
+            let line = necklace(0.198, 0.050, 0.008, 46)
+            var pearls = MeshData()
+            for p in line.dropLast() { pearls.append(Shape.ball(p, V3(0.0082, 0.0082, 0.0082), seg: 5)) }
+            add(.body, pearls, pearl, 0.16, 0.1)
+            watch(rose, 0x8E3B57, 0.80, strapMetal: 0)
+        case .lion:
+            // 斜めにかぶった小さな王冠
+            let top = V3(0.10, 1.14, 0.16)
+            var crown = MeshData()
+            for i in 0...60 {
+                let q = Float(i) / 60 * 2 * .pi
+                let spike = abs((Float(i) / 12).truncatingRemainder(dividingBy: 1) * 2 - 1)
+                let h = 0.13 + 0.20 * (1 - spike)
+                let dir = V3(cos(q), 0, sin(q))
+                crown.add(top + dir * 0.36, dir, 0, 0)
+                crown.add(top + dir * (0.36 + 0.05) + V3(-h * 0.12, h, 0), dir, 0, 1)
+            }
+            for i in 0..<UInt32(60) { crown.quad(i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2) }
+            add(.head, crown, gold, 0.18)
+            add(.head, Shape.ring(top + V3(0, 0.02, 0), axis: V3(0, 1, 0), 0.365, 0.030, seg: 48), gold, 0.16)
+            for i in 0..<5 {
+                let q = (Float(i) + 0.5) / 5 * 2 * .pi, dir = V3(cos(q), 0, sin(q))
+                add(.head, Shape.ball(top + dir * 0.42 + V3(-0.04, 0.35, 0), V3(0.036, 0.036, 0.036), seg: 6), gold, 0.16)
+                add(.head, Shape.ball(top + dir * 0.385 + V3(0, 0.09, 0), V3(0.036, 0.044, 0.036), seg: 6), i % 2 == 0 ? ruby : emerald, 0.06, 0.1, glow: 0.35)
+            }
+            watch(gold, 0x3A1D10, 1.25, strapMetal: 0)
+            fingerRing(gold, ruby)
+            // 勲章
+            let m = chest(-0.085 * b, 0.030, 0.006)
+            for i in 0..<8 { let q = Float(i) / 8 * 2 * .pi; add(.body, Shape.ball(m + V3(cos(q), sin(q), 0) * 0.012, V3(0.0075, 0.0075, 0.003), seg: 4), gold) }
+            add(.body, Shape.ball(m + V3(0, 0, 0.003), V3(0.009, 0.009, 0.005), seg: 6), ruby, 0.08, 0.1, glow: 0.3)
+        case .panther:
+            earring(v3(0.86, 0.50, 0.12)) { p, s in
+                add(.head, Shape.ball(p + V3(0.02 * s, -0.06, 0.03), V3(0.026, 0.026, 0.026), seg: 6), 0xEDF4F6, 0.05, 0.3, glow: 0.3)
+                add(.head, Shape.tube([p + V3(0.02 * s, -0.06, 0.03), p + V3(0.02 * s, -0.22, 0.03)], radius: { _ in 0.009 }, sides: 5), steel)
+                gem(.head, p + V3(0.02 * s, -0.31, 0.03), 0.070, emerald)
+            }
+            let line = necklace(0.200, 0.062, 0.006, 40)
+            add(.body, Shape.tube(line, radius: { _ in 0.0028 }, sides: 6), steel, 0.15)
+            for i in stride(from: 12, through: 28, by: 4) { gem(.body, line[i] + V3(0, -0.004, 0.003), i == 20 ? 0.0150 : 0.0082, emerald) }
+            bangle(0xEDF4F6, 0.018, 0.0042, 0.8, 0.08); bangle(emerald, 0.029, 0.0036, 0.3, 0.1)
+            fingerRing(steel, emerald)
+        }
+        return out
     }
 }
 
@@ -1261,6 +1507,7 @@ nonisolated struct AnimalModel: Sendable {
     var paw: FurMesh
     var claws: MeshData
     var bulk: Float
+    var gear: [Gear]
 
     static let shellCount = 9
 
@@ -1361,7 +1608,7 @@ nonisolated struct AnimalModel: Sendable {
         }
 
         // 胴体(単位: メートル, 椅子に座った上半身)
-        let b: Float = [1.16, 0.90, 1.02, 1.12, 1.14, 0.84, 1.12, 0.98][a.rawValue]
+        let b: Float = [1.16, 0.87, 1.04, 1.12, 1.05, 0.82, 1.12, 0.91][a.rawValue]
         let body = Clay([
             .ball(v3(0, -0.12, -0.10), v3(0.205 * b, 0.30, 0.150 * b), k: 0.1),
             .ball(v3(0, 0.08, -0.10), v3(0.200 * b, 0.155, 0.130 * b), k: 0.12),
@@ -1407,7 +1654,8 @@ nonisolated struct AnimalModel: Sendable {
             claws.append(Shape.tube([wrist + r, wrist + mixv(r, t, 0.5) + v3(0, 0.002, 0), wrist + t], radius: { 0.0055 * (1.02 - $0) }, sides: 6))
         }
         return AnimalModel(animal: a, design: d, head: head, mouth: mouth, nose: nose, torso: torso,
-                           sleeve: sleeve, paw: paw, claws: claws, bulk: b)
+                           sleeve: sleeve, paw: paw, claws: claws, bulk: b,
+                           gear: Jeweler.make(a, d, head: clay, body: body, bulk: b))
     }
 }
 
@@ -1852,18 +2100,19 @@ enum Look {
 
     struct Outfit {
         var jacket: Int, lapel: Int, shirt: Int, vest: Int?, tie: Int, bow: Bool, pocket: Int, button: Int, openCollar = false
+        var cuff: Int
     }
 
     static func outfit(_ a: Animal) -> Outfit {
         switch a {
-        case .bear: return Outfit(jacket: 0x26382C, lapel: 0x1A281F, shirt: 0xE9E4D8, vest: 0x4A3420, tie: 0x7A1420, bow: true, pocket: 0xD8B25A, button: 0xC79A3C)
-        case .fox: return Outfit(jacket: 0x5C1224, lapel: 0x1B0A10, shirt: 0xEDE6DA, vest: 0x2A0D14, tie: 0xC99A35, bow: false, pocket: 0xE8D9B0, button: 0xD0A645)
-        case .wolf: return Outfit(jacket: 0x2B3038, lapel: 0x20242B, shirt: 0xD7DBE0, vest: 0x23272E, tie: 0x55657A, bow: false, pocket: 0xBCC6D2, button: 0x8D949C)
-        case .tiger: return Outfit(jacket: 0x14181F, lapel: 0x0C0E12, shirt: 0x7E1712, vest: nil, tie: 0, bow: false, pocket: 0xC8701E, button: 0xC79A3C, openCollar: true)
-        case .panda: return Outfit(jacket: 0xE6DFCF, lapel: 0xF4EFE4, shirt: 0xFAF7F0, vest: nil, tie: 0x111114, bow: true, pocket: 0x9E1626, button: 0x1A1A1E)
-        case .rabbit: return Outfit(jacket: 0x54718F, lapel: 0x456079, shirt: 0xF4EFE6, vest: 0xC7B79A, tie: 0x8E3B57, bow: true, pocket: 0xF0D7DE, button: 0xE2C27A)
-        case .lion: return Outfit(jacket: 0x16213F, lapel: 0xB08A3A, shirt: 0xF2ECDE, vest: 0x8E6B2A, tie: 0x5E0F1C, bow: false, pocket: 0xE9D9A8, button: 0xE2BC58)
-        case .panther: return Outfit(jacket: 0x111016, lapel: 0x25232B, shirt: 0x1D1B22, vest: nil, tie: 0x6A0F1D, bow: true, pocket: 0xA8182A, button: 0x9A9AA4)
+        case .bear: return Outfit(jacket: 0x26382C, lapel: 0x1A281F, shirt: 0xE9E4D8, vest: 0x5A3E24, tie: 0x7A1420, bow: true, pocket: 0xD8B25A, button: 0xC79A3C, cuff: 0xE9E4D8)
+        case .fox: return Outfit(jacket: 0x6E0F24, lapel: 0x4A0816, shirt: 0xD9A84A, vest: nil, tie: 0, bow: false, pocket: 0, button: 0xE8B64C, cuff: 0xD9A84A)
+        case .wolf: return Outfit(jacket: 0x33383F, lapel: 0x24282E, shirt: 0x15171B, vest: 0x272B31, tie: 0x8A95A3, bow: false, pocket: 0xBCC6D2, button: 0x8D949C, cuff: 0x15171B)
+        case .tiger: return Outfit(jacket: 0x121318, lapel: 0x1E1A14, shirt: 0x8E1A14, vest: nil, tie: 0, bow: false, pocket: 0xC8701E, button: 0xC79A3C, openCollar: true, cuff: 0x8E1A14)
+        case .panda: return Outfit(jacket: 0xB4121F, lapel: 0x8C0C17, shirt: 0xE8B64C, vest: nil, tie: 0, bow: false, pocket: 0, button: 0xE8B64C, cuff: 0xE8B64C)
+        case .rabbit: return Outfit(jacket: 0x86A9C8, lapel: 0xF7F2EA, shirt: 0xF7F2EA, vest: nil, tie: 0, bow: false, pocket: 0, button: 0xF6EEE4, cuff: 0xF7F2EA)
+        case .lion: return Outfit(jacket: 0x16213F, lapel: 0xB08A3A, shirt: 0xF2ECDE, vest: 0x8E6B2A, tie: 0x5E0F1C, bow: false, pocket: 0xE9D9A8, button: 0xE2BC58, cuff: 0xF2ECDE)
+        case .panther: return Outfit(jacket: 0x0E0E13, lapel: 0x0B3D30, shirt: 0x0E0E13, vest: nil, tie: 0, bow: false, pocket: 0, button: 0x0B8F5E, cuff: 0x0B5A44)
         }
     }
 
@@ -1872,47 +2121,142 @@ enum Look {
             let o = outfit(a)
             return Canvas.image(1024, 512) { g in
                 g.fill(UIColor(hex: o.jacket))
-                let cx: CGFloat = 256
-                let top: CGFloat = 70, low: CGFloat = o.vest == nil ? 330 : 300
-                let dark = UIColor(white: 0, alpha: 0.35)
-                // シャツとベスト
-                g.poly([(cx - 92, top - 70), (cx + 92, top - 70), (cx + 70, top + 60), (cx, low), (cx - 70, top + 60)], UIColor(hex: o.shirt))
-                for k in 0..<5 { g.rect(cx - 40 + CGFloat(k) * 18, top, 1.5, 200, UIColor(white: 0, alpha: 0.07)) }
-                if let v = o.vest {
-                    g.poly([(cx - 66, 170), (cx, 262), (cx + 66, 170), (cx + 74, 200), (cx + 40, 360), (cx, 340), (cx - 40, 360), (cx - 74, 200)], UIColor(hex: v))
-                    g.stroke([(cx - 66, 170), (cx, 262), (cx + 66, 170)], 3, UIColor(white: 1, alpha: 0.14))
-                    for k in 0..<3 { g.disc(cx, 280 + CGFloat(k) * 22, 4.5, UIColor(hex: o.button)) }
-                }
-                if o.openCollar {
-                    g.poly([(cx - 40, top - 70), (cx + 40, top - 70), (cx, 176)], UIColor(hex: 0xE8D9C4))
-                } else if !o.bow {
-                    g.poly([(cx - 13, 100), (cx + 13, 100), (cx + 9, 122), (cx + 21, 236), (cx, 262), (cx - 21, 236), (cx - 9, 122)], UIColor(hex: o.tie))
-                    g.stroke([(cx - 9, 122), (cx + 9, 122)], 3, dark)
-                    for k in 0..<6 { g.stroke([(cx - 15, 146 + CGFloat(k) * 18), (cx + 15, 134 + CGFloat(k) * 18)], 2.4, UIColor(white: 1, alpha: 0.16)) }
-                } else {
-                    for k in 0..<4 { g.disc(cx, 140 + CGFloat(k) * 30, 3.4, UIColor(white: 0, alpha: 0.55)) }
-                }
-                // 襟
-                for s in [CGFloat(-1), 1] {
-                    let shade = [(cx + s * 98, 6), (cx + s * 150, 118), (cx + s * 124, 142), (cx + s * 136, 168), (cx + s * 8, low + 34), (cx, low + 6), (cx + s * 62, 130)] as [(CGFloat, CGFloat)]
-                    g.poly(shade.map { ($0.0 + s * 5, $0.1 + 5) }, dark)
-                    g.poly(shade, UIColor(hex: o.lapel))
-                    g.stroke([shade[1], shade[2], shade[3]], 2.5, dark)
-                    g.stroke([shade[0], shade[6], shade[5]], 2, UIColor(white: 1, alpha: 0.10))
-                    // カラー
-                    g.poly([(cx + s * 4, 92), (cx + s * 60, 40), (cx + s * 66, 96), (cx + s * 34, 134)], UIColor(hex: o.shirt))
-                    g.stroke([(cx + s * 4, 92), (cx + s * 34, 134), (cx + s * 66, 96)], 2, UIColor(white: 0, alpha: 0.25))
-                }
-                g.stroke([(cx, low + 6), (cx + 6, 512)], 2.5, dark)
-                for k in 0..<2 {
-                    g.disc(cx + 16, low + 34 + CGFloat(k) * 48, 8, dark)
-                    g.disc(cx + 14, low + 32 + CGFloat(k) * 48, 7, UIColor(hex: o.button))
-                }
-                // ポケットチーフ
-                g.stroke([(cx + 128, 214), (cx + 184, 206)], 4, dark)
-                g.poly([(cx + 134, 212), (cx + 142, 186), (cx + 152, 202), (cx + 162, 182), (cx + 174, 206)], UIColor(hex: o.pocket))
+                if a.female { gown(a, o, g) } else { suit(a, o, g) }
             }
         }
+    }
+
+    /// 女性陣のドレス
+    private static func gown(_ a: Animal, _ o: Outfit, _ g: Canvas) {
+        let cx: CGFloat = 256
+        let dark = UIColor(white: 0, alpha: 0.32), gold = UIColor(hex: o.button)
+        var q = Dice(a.rawValue + 70)
+        // 腰に向かう縫い線と陰影
+        for s in [CGFloat(-1), 1] {
+            g.stroke([(cx + s * 118, 60), (cx + s * 92, 190), (cx + s * 74, 330), (cx + s * 96, 512)], 2.5, dark)
+        }
+        switch a {
+        case .fox:
+            // ワイン色のベルベット+金刺繍の前身頃
+            g.poly([(cx - 80, 40), (cx + 80, 40), (cx + 62, 200), (cx + 40, 340), (cx, 372), (cx - 40, 340), (cx - 62, 200)], UIColor(hex: o.lapel))
+            for s in [CGFloat(-1), 1] { g.stroke([(cx + s * 80, 40), (cx + s * 62, 200), (cx + s * 40, 340), (cx, 372)], 5, gold) }
+            for k in 0..<6 {
+                let y = 96 + CGFloat(k) * 44, w = 34 - CGFloat(k) * 3
+                for s in [CGFloat(-1), 1] {
+                    let p = UIBezierPath()
+                    p.move(to: CGPoint(x: cx, y: y + 26))
+                    p.addCurve(to: CGPoint(x: cx + s * w, y: y), controlPoint1: CGPoint(x: cx + s * w, y: y + 34), controlPoint2: CGPoint(x: cx + s * w * 1.5, y: y + 8))
+                    p.addQuadCurve(to: CGPoint(x: cx + s * 7, y: y + 4), controlPoint: CGPoint(x: cx + s * w * 0.6, y: y - 14))
+                    g.line(p, 3, gold)
+                }
+                g.disc(cx, y + 26, 5, gold)
+            }
+            g.stroke([(cx - 130, 330), (cx, 384), (cx + 130, 330)], 16, UIColor(hex: 0x2C040C))
+        case .panda:
+            // チャイナドレス
+            for _ in 0..<46 {
+                let x = CGFloat(q.range(40, 990)), y = CGFloat(q.range(80, 500)), r = CGFloat(q.range(9, 15))
+                for i in 0..<5 { let t = CGFloat(i) / 5 * 2 * .pi; g.disc(x + cos(t) * r * 0.55, y + sin(t) * r * 0.55, r * 0.42, UIColor(hex: 0xE8B64C, alpha: 0.42)) }
+                g.disc(x, y, r * 0.22, UIColor(hex: 0xB4121F))
+            }
+            g.poly([(cx - 74, 30), (cx + 74, 30), (cx + 66, 100), (cx - 66, 100)], UIColor(hex: o.lapel))
+            g.stroke([(cx - 66, 100), (cx + 66, 100)], 5, gold)
+            g.stroke([(cx, 44), (cx, 104), (cx + 40, 142), (cx + 100, 168), (cx + 128, 220), (cx + 132, 512)], 9, gold)
+            g.stroke([(cx, 44), (cx, 104), (cx + 40, 142), (cx + 100, 168), (cx + 128, 220), (cx + 132, 512)], 3, UIColor(hex: o.lapel))
+            for (x, y) in [(cx, 74), (cx + 22, 124), (cx + 74, 156), (cx + 130, 250), (cx + 132, 330)] as [(CGFloat, CGFloat)] {
+                g.stroke([(x - 20, y), (x + 20, y)], 6, gold)
+                g.disc(x, y, 8, gold)
+            }
+        case .rabbit:
+            for k in 0..<130 { g.disc(CGFloat(k % 26) * 40 + (k / 26 % 2 == 0 ? 0 : 20), CGFloat(k / 26) * 96 + 60 + CGFloat(k % 3) * 14, 5, UIColor(white: 1, alpha: 0.42)) }
+            // 丸襟とレース
+            for s in [CGFloat(-1), 1] {
+                let p = UIBezierPath()
+                p.move(to: CGPoint(x: cx, y: 118))
+                p.addCurve(to: CGPoint(x: cx + s * 128, y: 96), controlPoint1: CGPoint(x: cx + s * 20, y: 190), controlPoint2: CGPoint(x: cx + s * 124, y: 178))
+                p.addLine(to: CGPoint(x: cx + s * 86, y: 20))
+                p.addLine(to: CGPoint(x: cx, y: 40))
+                p.close()
+                g.shape(p, UIColor(hex: o.lapel))
+                for i in 0...9 { let t = CGFloat(i) / 9; g.disc(cx + s * (8 + 118 * t), 128 + sin(t * .pi) * 38 - t * 26, 9, UIColor(hex: o.lapel)) }
+                for i in 0...9 { let t = CGFloat(i) / 9; g.disc(cx + s * (8 + 118 * t), 128 + sin(t * .pi) * 38 - t * 26, 3, UIColor(hex: 0x86A9C8)) }
+            }
+            for k in 0..<5 { g.disc(cx, 188 + CGFloat(k) * 34, 7, dark); g.disc(cx - 1, 186 + CGFloat(k) * 34, 6.5, gold) }
+            g.rect(0, 356, 1024, 34, UIColor(hex: 0xD8506E))
+            g.rect(0, 356, 1024, 4, UIColor(white: 1, alpha: 0.25))
+        default:
+            // 黒いスパンコール+エメラルドのショール
+            for _ in 0..<2600 {
+                let v = q.next()
+                g.disc(CGFloat(q.next()) * 1024, CGFloat(q.next()) * 512, 2.2, v > 0.90 ? UIColor(hex: 0x8FE8CC, alpha: 0.9) : UIColor(white: 0.55, alpha: CGFloat(v) * 0.45))
+            }
+            for s in [CGFloat(-1), 1] {
+                let p = UIBezierPath()
+                p.move(to: CGPoint(x: cx + s * 84, y: 10))
+                p.addCurve(to: CGPoint(x: cx, y: 350), controlPoint1: CGPoint(x: cx + s * 96, y: 150), controlPoint2: CGPoint(x: cx + s * 50, y: 260))
+                p.addLine(to: CGPoint(x: cx, y: 392))
+                p.addCurve(to: CGPoint(x: cx + s * 168, y: 40), controlPoint1: CGPoint(x: cx + s * 110, y: 330), controlPoint2: CGPoint(x: cx + s * 170, y: 190))
+                p.close()
+                g.shape(p, UIColor(hex: o.lapel))
+                g.line(p, 2.5, UIColor(hex: 0x1C8A6A))
+            }
+        }
+    }
+
+    /// 男性陣のスーツ
+    private static func suit(_ a: Animal, _ o: Outfit, _ g: Canvas) {
+        let cx: CGFloat = 256
+        let top: CGFloat = 70, low: CGFloat = o.vest == nil ? 330 : 300
+        let dark = UIColor(white: 0, alpha: 0.35)
+        if a == .wolf || a == .bear {   // 細いストライプ
+            var x: CGFloat = 0
+            while x < 1024 { g.rect(x, 0, 1.4, 512, UIColor(white: 1, alpha: a == .wolf ? 0.13 : 0.07)); x += 17 }
+        }
+        // シャツとベスト
+        g.poly([(cx - 92, top - 70), (cx + 92, top - 70), (cx + 70, top + 60), (cx, low), (cx - 70, top + 60)], UIColor(hex: o.shirt))
+        for k in 0..<5 { g.rect(cx - 40 + CGFloat(k) * 18, top, 1.5, 200, UIColor(white: 0, alpha: 0.07)) }
+        if let v = o.vest {
+            g.poly([(cx - 66, 170), (cx, 262), (cx + 66, 170), (cx + 74, 200), (cx + 40, 360), (cx, 340), (cx - 40, 360), (cx - 74, 200)], UIColor(hex: v))
+            g.stroke([(cx - 66, 170), (cx, 262), (cx + 66, 170)], 3, UIColor(white: 1, alpha: 0.14))
+            for k in 0..<3 { g.disc(cx, 280 + CGFloat(k) * 22, 4.5, UIColor(hex: o.button)) }
+        }
+        if o.openCollar {
+            g.poly([(cx - 40, top - 70), (cx + 40, top - 70), (cx + 26, 130), (cx, 208), (cx - 26, 130)], UIColor(hex: 0xEBDCC6))
+        } else if !o.bow {
+            g.poly([(cx - 13, 100), (cx + 13, 100), (cx + 9, 122), (cx + 21, 236), (cx, 262), (cx - 21, 236), (cx - 9, 122)], UIColor(hex: o.tie))
+            g.stroke([(cx - 9, 122), (cx + 9, 122)], 3, dark)
+            for k in 0..<6 { g.stroke([(cx - 15, 146 + CGFloat(k) * 18), (cx + 15, 134 + CGFloat(k) * 18)], 2.4, UIColor(white: 1, alpha: 0.16)) }
+            g.rect(cx - 17, 190, 34, 4, UIColor(hex: o.button))     // ネクタイピン
+        } else {
+            for k in 0..<4 { g.disc(cx, 140 + CGFloat(k) * 30, 3.4, UIColor(white: 0, alpha: 0.55)) }
+        }
+        if a == .lion {     // 飾帯
+            g.poly([(cx + 122, 10), (cx + 160, 60), (cx - 66, 420), (cx - 112, 380)], UIColor(hex: 0xA3182A))
+            for (p, r) in [((cx + 128, 18), (cx - 104, 388)), ((cx + 154, 52), (cx - 74, 412))] as [((CGFloat, CGFloat), (CGFloat, CGFloat))] { g.stroke([p, r], 4, UIColor(hex: 0xE2BC58)) }
+        }
+        // 襟
+        for s in [CGFloat(-1), 1] {
+            let shade = [(cx + s * 98, 6), (cx + s * 150, 118), (cx + s * 124, 142), (cx + s * 136, 168), (cx + s * 8, low + 34), (cx, low + 6), (cx + s * 62, 130)] as [(CGFloat, CGFloat)]
+            g.poly(shade.map { ($0.0 + s * 5, $0.1 + 5) }, dark)
+            g.poly(shade, UIColor(hex: o.lapel))
+            if a == .tiger { // 襟の金刺繍
+                for k in 0..<7 { let t = CGFloat(k) / 7; g.ring(cx + s * (118 - 92 * t), 150 + 170 * t, 7 - 3 * t, 2, UIColor(hex: 0xC79A3C)) }
+                g.stroke([shade[3], shade[4]], 2.5, UIColor(hex: 0xC79A3C))
+            }
+            g.stroke([shade[1], shade[2], shade[3]], 2.5, dark)
+            g.stroke([shade[0], shade[6], shade[5]], 2, UIColor(white: 1, alpha: 0.10))
+            // カラー
+            g.poly([(cx + s * (o.openCollar ? 30 : 4), 92), (cx + s * 60, 40), (cx + s * 78, 96), (cx + s * (o.openCollar ? 62 : 34), 140)], UIColor(hex: o.shirt))
+            g.stroke([(cx + s * (o.openCollar ? 30 : 4), 92), (cx + s * (o.openCollar ? 62 : 34), 140), (cx + s * 78, 96)], 2, UIColor(white: 0, alpha: 0.35))
+        }
+        g.stroke([(cx, low + 6), (cx + 6, 512)], 2.5, dark)
+        for k in 0..<2 {
+            g.disc(cx + 16, low + 34 + CGFloat(k) * 48, 8, dark)
+            g.disc(cx + 14, low + 32 + CGFloat(k) * 48, 7, UIColor(hex: o.button))
+        }
+        // ポケットチーフ
+        g.stroke([(cx + 128, 214), (cx + 184, 206)], 4, dark)
+        g.poly([(cx + 134, 212), (cx + 142, 186), (cx + 152, 202), (cx + 162, 182), (cx + 174, 206)], UIColor(hex: o.pocket))
     }
 }
 
@@ -1929,6 +2273,7 @@ final class Vault {
         var mouth: SCNGeometry, nose: SCNGeometry, torso: SCNGeometry, sleeve: SCNGeometry
         var paw: SCNGeometry, pawShells: [SCNGeometry], claws: SCNGeometry
         var neckFur: [SCNMaterial], neckColor: V3
+        var gear: [(Gear.Place, SCNGeometry)]
         var model: AnimalModel
     }
 
@@ -1938,6 +2283,23 @@ final class Vault {
         let todo = Set(animals).filter { models[$0] == nil }
         let jobs = todo.map { a in Task.detached(priority: .userInitiated) { AnimalModel.make(a) } }
         for j in jobs { let m = await j.value; models[m.animal] = m }
+    }
+
+    /// 同じ質感のパーツは1つにまとめて描画を軽くする
+    private static func polish(_ g: [Gear]) -> [(Gear.Place, SCNGeometry)] {
+        var groups: [String: Gear] = [:], order: [String] = []
+        for p in g {
+            let key = "\(p.place.rawValue)-\(p.color)-\(p.rough)-\(p.metal)-\(p.glow)-\(p.alpha)"
+            if groups[key] == nil { groups[key] = p; order.append(key) } else { groups[key]?.mesh.append(p.mesh) }
+        }
+        return order.compactMap { k in
+            guard let p = groups[k] else { return nil }
+            let c = UIColor(hex: p.color, alpha: CGFloat(p.alpha))
+            let m = Look.pbr(c, CGFloat(p.rough), metal: CGFloat(p.metal), emission: p.glow > 0 ? UIColor(hex: p.color) : nil, emit: CGFloat(p.glow))
+            m.isDoubleSided = true
+            if p.alpha < 1 { m.blendMode = .alpha; m.writesToDepthBuffer = false }
+            return (p.place, Look.geometry(p.mesh, m))
+        }
     }
 
     func get(_ a: Animal) -> Parts? {
@@ -1972,6 +2334,7 @@ final class Vault {
             claws: Look.geometry(m.claws, Look.pbr(UIColor(hex: 0x1C1614), 0.3)),
             neckFur: [furMat(base, shell: false)] + pawImgs.map { furMat($0, shell: true) },
             neckColor: Zoo.linear(Zoo.coat(a, V3(0.3, -0.05, -0.9), V3(0, 0, -1), a == .lion ? 3 : 0, m.design)),
+            gear: Vault.polish(m.gear),
             model: m)
         parts[a] = p
         return p
@@ -2006,7 +2369,7 @@ final class CharacterRig {
         let d = p.model.design
         let o = Look.outfit(a)
         let hs = CharacterRig.headSize * d.headScale
-        headHeight = 0.345 + hs * (d.bigEar ? 2.2 : 1.35)
+        headHeight = 0.345 + hs * (d.bigEar ? 2.2 : (a == .lion ? 1.65 : 1.35))
 
         root.addChildNode(body)
         torso.geometry = p.torso
@@ -2014,6 +2377,9 @@ final class CharacterRig {
 
         // 首飾り
         if o.bow { body.addChildNode(CharacterRig.bowTie(UIColor(hex: o.tie), bulk: p.model.bulk)) }
+
+        func wear(_ place: Gear.Place, on n: SCNNode) { for (k, g) in p.gear where k == place { n.addChildNode(SCNNode(geometry: g)) } }
+        wear(.body, on: body)
 
         // 腕
         for side in [Float(1), Float(-1)] {
@@ -2027,10 +2393,11 @@ final class CharacterRig {
             inner.addChildNode(SCNNode(geometry: p.sleeve))
             inner.addChildNode(CharacterRig.pawNode(p, order: order))
             let cuff = SCNNode(geometry: SCNTorus(ringRadius: 0.037, pipeRadius: 0.009))
-            cuff.geometry?.materials = [Look.pbr(UIColor(hex: o.shirt), 0.7)]
+            cuff.geometry?.materials = [Look.pbr(UIColor(hex: o.cuff), 0.7)]
             cuff.position = SCNVector3(0.151, 0.036, 0.183)
             cuff.eulerAngles = SCNVector3(Float.pi / 2, -0.55, 0)
             inner.addChildNode(cuff)
+            wear(side > 0 ? .rightArm : .leftArm, on: inner)
             arm.addChildNode(inner)
             flip.addChildNode(arm)
             body.addChildNode(flip)
@@ -2053,6 +2420,7 @@ final class CharacterRig {
         }
         head.addChildNode(SCNNode(geometry: p.mouth))
         head.addChildNode(SCNNode(geometry: p.nose))
+        wear(.head, on: head)
 
         let clay = Clay(d.blobs)
         let surf = clay.snap(d.eye), sn = clay.normal(surf, 0.05)
@@ -2075,6 +2443,7 @@ final class CharacterRig {
             up.scale = SCNVector3(d.eyeR * 1.07, d.eyeR * 1.07, d.eyeR * 1.07)
             up.eulerAngles = SCNVector3(d.lidUp, 0, side * d.lidRoll)
             socket.addChildNode(up)
+            wear(.lids, on: up)
             lids.append(up)
             let low = SCNNode(geometry: lidGeo)
             low.scale = up.scale
@@ -5606,7 +5975,7 @@ struct LobbyView: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
                 ForEach(Animal.allCases) { a in animal(a) }
             }
-            Text("\(hub.myAnimal.species) — \(hub.myAnimal.tagline)").font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
+            Text("\(hub.myAnimal.species)\(hub.myAnimal.sex) — \(hub.myAnimal.tagline)").font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
         }
         .padding(12)
         .panel()
